@@ -24,6 +24,14 @@ apt-get update -q -y && apt-get install -q -y \
 # Optional user-space Python tools are persistent and are installed only when
 # install.sh is explicitly run with -p. Do not reinstall them at VM startup.
 
+# Restore original-path mounts before services start. Cloud Shell does not
+# always set SUDO_USER; the installed customization file belongs to its user.
+storage_user="${SUDO_USER:-$(stat -c %U -- "${BASH_SOURCE[0]}")}"
+if [[ -n "$storage_user" && "$storage_user" != root ]]; then
+    su - "$storage_user" -c 'if [ -x "$HOME/.local/bin/nodetmp" ]; then "$HOME/.local/bin/nodetmp" enforce "$HOME"; fi' || \
+        echo 'nodetmp: boot storage preparation failed; service startup checks will retry.' >&2
+fi
+
 # Start PostgreSQL service and ensure local dev database
 service postgresql start
 su - postgres -c "psql -c \"CREATE USER postgres WITH SUPERUSER PASSWORD 'postgres';\" 2>/dev/null || true"
@@ -35,10 +43,4 @@ service nginx start
 # Ensure cloudflared is installed in /usr/local/bin
 if [ ! -f /usr/local/bin/cloudflared ]; then
     curl -L -s https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared
-fi
-
-# Recreate ephemeral dependency/cache targets after the Cloud Shell VM resets.
-# This does not install packages; normal npm/composer/uv commands populate /tmp.
-if [ -n "${SUDO_USER:-}" ]; then
-    su - "$SUDO_USER" -c 'if [ -x "$HOME/.local/bin/nodetmp" ]; then "$HOME/.local/bin/nodetmp" enforce "$HOME"; fi' || true
 fi

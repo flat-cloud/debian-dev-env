@@ -48,6 +48,8 @@ alias nmprune="nodetmp prune"
 # Global package caches -> per-user /tmp storage (keeps $HOME disk clean)
 [[ ! -r "$HOME/.config/cloudshell-env/dependency-cache-env.sh" ]] || \
   source "$HOME/.config/cloudshell-env/dependency-cache-env.sh"
+[[ ! -r "$HOME/.config/cloudshell-env/nodetmp-auto.sh" ]] || \
+  source "$HOME/.config/cloudshell-env/nodetmp-auto.sh"
 
 alias pyvenv="nodetmp venv"
 

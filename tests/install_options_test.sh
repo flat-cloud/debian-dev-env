@@ -16,6 +16,9 @@ help_output="$("$INSTALLER" --help)"
 [[ "$help_output" == *"skipped unless their explicit flags"* ]] || \
     fail "help does not explain opt-in behavior"
 
+grep -Fq 'if [ -n "${BASH_VERSION:-}${ZSH_VERSION:-}" ] && [ -r "$HOME/.config/cloudshell-env/nodetmp-auto.sh" ]; then' \
+    "$REPO_ROOT/scripts/install-storage.sh" || fail "auto hook is not guarded from non-Bash/Zsh profile readers"
+
 if "$INSTALLER" --not-a-real-option >/dev/null 2>&1; then
     fail "unknown installer option should fail"
 fi

@@ -13,6 +13,8 @@ export UV_CACHE_DIR="$_cloudshell_dep_root/uv"
 
 export COMPOSER_CACHE_DIR="$_cloudshell_dep_root/composer"
 
+export GOCACHE="$_cloudshell_dep_root/go-build"
+
 export PLAYWRIGHT_BROWSERS_PATH="$_cloudshell_dep_root/ms-playwright"
 export PUPPETEER_CACHE_DIR="$_cloudshell_dep_root/puppeteer"
 export CYPRESS_CACHE_FOLDER="$_cloudshell_dep_root/cypress"

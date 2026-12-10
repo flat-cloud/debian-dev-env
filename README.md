@@ -82,14 +82,18 @@ To prevent reproducible dependencies from consuming your persistent **5 GB `$HOM
 
 The installer and boot customization run `nodetmp enforce` automatically. Existing real dependency directories are moved to `/tmp`; after a Cloud Shell VM reset, broken managed links are recreated with empty targets. Enforcement never downloads packages. Run the normal locked install command (`npm ci`, `composer install`, `uv sync`, and so on) when you first need a project in the new session. `nmfix` remains available when you explicitly want broken links restored and dependencies installed.
 
-The cache setup is active in both login Bash and Zsh. It covers npm, pnpm, Yarn, Bun, pip, uv, Composer, Playwright, Puppeteer, and Cypress caches without moving persistent configuration or credentials.
+The cache setup is active in both login Bash and Zsh. It covers npm, pnpm, Yarn, Bun, pip, uv, Composer, Go build, Playwright, Puppeteer, and Cypress caches without moving persistent configuration or credentials.
+
+### Claude Code `cloudshell` skill
+
+`install.sh` copies `claude/skills/cloudshell` to `~/.claude/skills/cloudshell`. The skill tells Claude Code how to reclaim home storage with `nodetmp`, prune old Claude Code versions, and declutter Git worktrees. Its `scripts/worktrees.sh [--apply] [repo...]` fetches each repo under `~/work`, fast-forwards the local base branch (staging, develop, main, or master; override with `BASE=`), and removes clean worktrees already merged, rebased, or squash-merged into it. It runs as a dry run unless `--apply` is given.
 
 ### Development checks
 
 Run the dependency-free regression suite before changing `nodetmp`:
 
 ```bash
-bash -n bin/nodetmp install.sh dotfiles/.customize_environment tests/nodetmp_test.sh
+bash -n bin/nodetmp install.sh claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment tests/nodetmp_test.sh
 sh -n dotfiles/dependency-cache-env.sh
 zsh -n dotfiles/.zshrc dotfiles/.p10k.zsh
 ./tests/install_options_test.sh

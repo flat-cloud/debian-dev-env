@@ -188,6 +188,16 @@ if [ -f "$SCRIPT_DIR/bin/nodetmp" ]; then
 fi
 
 
+# 1c-2. Claude Code skill for Cloud Shell storage management
+if [ -d "$SCRIPT_DIR/claude/skills/cloudshell" ]; then
+    echo "🧠 Installing Claude Code cloudshell skill..."
+    mkdir -p "$HOME_DIR/.claude/skills"
+    rm -rf "$HOME_DIR/.claude/skills/cloudshell"
+    cp -r "$SCRIPT_DIR/claude/skills/cloudshell" "$HOME_DIR/.claude/skills/cloudshell"
+    chmod +x "$HOME_DIR/.claude/skills/cloudshell/scripts/"*.sh
+fi
+
+
 # 1d. GitHub CLI Setup
 if [ -n "$GH_TOKEN" ] || [ -n "$GITHUB_TOKEN" ]; then
     TOKEN="${GH_TOKEN:-$GITHUB_TOKEN}"

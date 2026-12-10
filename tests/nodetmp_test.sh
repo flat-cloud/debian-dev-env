@@ -162,7 +162,7 @@ assert_directory "$external"
 
 # Login-shell cache variables use the same per-user ephemeral store.
 unset NPM_CONFIG_CACHE YARN_CACHE_FOLDER BUN_INSTALL_CACHE_DIR
-unset PIP_CACHE_DIR UV_CACHE_DIR COMPOSER_CACHE_DIR
+unset PIP_CACHE_DIR UV_CACHE_DIR COMPOSER_CACHE_DIR GOCACHE
 unset PLAYWRIGHT_BROWSERS_PATH PUPPETEER_CACHE_DIR CYPRESS_CACHE_FOLDER
 . "$REPO_ROOT/dotfiles/dependency-cache-env.sh"
 assert_equals "$NODETMP_STORE_DIR/cache/npm" "$NPM_CONFIG_CACHE"
@@ -171,6 +171,7 @@ assert_equals "$NODETMP_STORE_DIR/cache/bun" "$BUN_INSTALL_CACHE_DIR"
 assert_equals "$NODETMP_STORE_DIR/cache/pip" "$PIP_CACHE_DIR"
 assert_equals "$NODETMP_STORE_DIR/cache/uv" "$UV_CACHE_DIR"
 assert_equals "$NODETMP_STORE_DIR/cache/composer" "$COMPOSER_CACHE_DIR"
+assert_equals "$NODETMP_STORE_DIR/cache/go-build" "$GOCACHE"
 assert_equals "$NODETMP_STORE_DIR/cache/ms-playwright" "$PLAYWRIGHT_BROWSERS_PATH"
 assert_equals "$NODETMP_STORE_DIR/cache/puppeteer" "$PUPPETEER_CACHE_DIR"
 assert_equals "$NODETMP_STORE_DIR/cache/cypress" "$CYPRESS_CACHE_FOLDER"

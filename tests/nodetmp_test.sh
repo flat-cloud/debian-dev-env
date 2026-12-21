@@ -274,4 +274,68 @@ docker_prune_calls="$(<"$TEST_ROOT/docker-calls")"
 assert_contains "image prune --all --force" "$docker_prune_calls"
 assert_contains "builder prune --all --force" "$docker_prune_calls"
 
+# Prune: superseded Claude Code versions go; the launcher target stays.
+claude_versions="$HOME/.local/share/claude/versions"
+mkdir -p -- "$claude_versions" "$HOME/.local/bin"
+printf 'old\n' >"$claude_versions/2.0.0"
+printf 'new\n' >"$claude_versions/2.1.0"
+ln -sfn "$claude_versions/2.1.0" "$HOME/.local/bin/claude"
+"$NODETMP" prune "$HOME" --dry-run --no-docker --no-deps >/dev/null
+assert_file "$claude_versions/2.0.0"
+"$NODETMP" prune "$HOME" --no-docker --no-deps >/dev/null
+[[ ! -e "$claude_versions/2.0.0" ]] || fail "superseded Claude Code version should have been removed"
+assert_file "$claude_versions/2.1.0"
+
+# Prune: dependencies inside hidden .worktrees are offloaded too.
+worktree="$HOME/projects/repo/.worktrees/feature"
+mkdir -p -- "$worktree/node_modules"
+printf '{}\n' >"$worktree/package.json"
+printf 'dependency\n' >"$worktree/node_modules/example"
+"$NODETMP" prune "$HOME" --no-docker --no-binaries >/dev/null
+assert_symlink "$worktree/node_modules"
+assert_file "$worktree/node_modules/example"
+
+# Prune: Python caches go, but not inside a virtualenv or a hidden tool dir.
+mkdir -p -- "$HOME/projects/py/pkg/__pycache__" "$HOME/projects/py/.pytest_cache" \
+    "$HOME/.local/share/tool/__pycache__"
+printf 'x\n' >"$HOME/projects/py/pkg/__pycache__/mod.pyc"
+git -C "$HOME/projects/py" init -q
+"$NODETMP" prune "$HOME" --dry-run --no-docker --no-deps --no-binaries >/dev/null
+assert_directory "$HOME/projects/py/pkg/__pycache__"
+prune_output="$("$NODETMP" prune "$HOME" --no-docker --no-deps --no-binaries)"
+[[ ! -d "$HOME/projects/py/pkg/__pycache__" ]] || fail "__pycache__ should have been removed"
+[[ ! -d "$HOME/projects/py/.pytest_cache" ]] || fail ".pytest_cache should have been removed"
+assert_directory "$HOME/.local/share/tool/__pycache__"
+assert_contains "▸ Python caches" "$prune_output"
+assert_contains "(2 cache dirs)" "$prune_output"
+[[ "$prune_output" != *$'\r'* ]] || fail "non-interactive prune output contains progress control codes"
+
+# Prune: ignored build and coverage output goes; tracked build stays.
+build_repo="$HOME/projects/build-project"
+mkdir -p -- "$build_repo/build" "$build_repo/coverage" "$build_repo/tools/build"
+git -C "$build_repo" init -q
+printf '/build/\ncoverage/\n' >"$build_repo/.gitignore"
+printf 'tracked\n' >"$build_repo/tools/build/keep.sh"
+printf 'out\n' >"$build_repo/build/app.js"
+printf 'out\n' >"$build_repo/coverage/lcov.info"
+"$NODETMP" prune "$HOME" --no-docker --no-deps --no-binaries >/dev/null
+[[ ! -d "$build_repo/build" ]] || fail "ignored build should have been removed"
+[[ ! -d "$build_repo/coverage" ]] || fail "ignored coverage should have been removed"
+assert_file "$build_repo/tools/build/keep.sh"
+
+# Fix --no-install: re-create missing targets for project and cache links
+# without running package managers (simulates a VM recycle wiping /tmp).
+fix_project="$HOME/projects/fix-project"
+mkdir -p -- "$fix_project/node_modules" "$HOME/.cache/pip"
+printf '{}\n' >"$fix_project/package.json"
+"$NODETMP" link "$fix_project" >/dev/null
+"$NODETMP" enforce "$HOME" >/dev/null
+assert_symlink "$HOME/.cache/pip"
+rm -rf -- "$NODETMP_STORE_DIR"
+rm -f -- "$TEST_ROOT/npm-calls"
+"$NODETMP" fix --no-install >/dev/null
+assert_directory "$fix_project/node_modules"
+assert_directory "$HOME/.cache/pip"
+[[ ! -e "$TEST_ROOT/npm-calls" ]] || fail "fix --no-install ran npm"
+
 echo "PASS: nodetmp regression tests"

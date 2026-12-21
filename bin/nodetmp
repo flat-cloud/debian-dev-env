@@ -7,6 +7,25 @@ readonly STORE_ROOT="${NODETMP_STORE_DIR:-${TMPDIR:-/tmp}/dev_tmp_store/${UID}}"
 readonly LEGACY_STORE_ROOT="${TMPDIR:-/tmp}/dev_tmp_store"
 readonly SCAN_DEPTH="${NODETMP_SCAN_DEPTH:-8}"
 DRY_RUN=false
+FIX_INSTALL=true
+
+# Known package-manager and browser caches: "<persistent path>|<store name>".
+readonly -a CACHE_SPECS=(
+    "$HOME/.npm|npm"
+    "$HOME/.cache/pip|pip"
+    "$HOME/.cache/uv|uv"
+    "$HOME/.cache/yarn|yarn"
+    "$HOME/.cache/pnpm|pnpm"
+    "$HOME/.local/share/pnpm/store|pnpm-store"
+    "$HOME/.cache/ms-playwright|ms-playwright"
+    "$HOME/.cache/puppeteer|puppeteer"
+    "$HOME/.cache/Cypress|cypress"
+    "$HOME/.cache/composer|composer"
+    "$HOME/.composer/cache|composer-home"
+    "$HOME/.cache/cloud-code|cloud-code"
+    "$HOME/.cache/go-build|go-build"
+    "$HOME/gopath/pkg|gopath-pkg"
+)
 
 show_help() {
     cat <<'EOF'
@@ -19,9 +38,9 @@ Commands:
   venv              Ensure /tmp .venv exists, then create a virtualenv
   status, s         Check dependency status for the current project
   scan [path]       Audit dependency locations without changing them
-  fix, repair       Re-create missing /tmp targets for managed broken symlinks
+  fix, repair       Re-create missing /tmp targets for managed links and caches
   clean             Remove managed symlinks and temp data for the current project
-  prune [path]      Prune unused Docker data, dependencies, builds, and old binaries
+  prune [path]      Prune Docker data, dependencies, caches, ignored builds, and old binaries
   help              Display this help message
 
 Supported project directories:
@@ -35,11 +54,14 @@ Options for enforce:
   --dry-run         Show what would change
   --no-caches       Do not migrate known package-manager/browser caches
 
+Options for fix:
+  --no-install      Only re-create targets; do not reinstall dependencies
+
 Options for prune:
   --dry-run         Show filesystem changes; Docker reports usage only
   --no-docker       Do not prune unused Docker images and build cache
   --no-deps         Do not offload dependencies or remove orphaned temp stores
-  --no-binaries     Do not prune superseded Codex releases or NVM cache
+  --no-binaries     Do not prune superseded Codex/Claude Code releases or NVM cache
 
 Environment:
   NODETMP_STORE_DIR Override the temp storage root (default: /tmp/dev_tmp_store/$UID)
@@ -267,25 +289,9 @@ do_link() {
 do_caches() {
     local source
     local cache_name
-    local -a cache_specs=(
-        "$HOME/.npm|npm"
-        "$HOME/.cache/pip|pip"
-        "$HOME/.cache/uv|uv"
-        "$HOME/.cache/yarn|yarn"
-        "$HOME/.cache/pnpm|pnpm"
-        "$HOME/.local/share/pnpm/store|pnpm-store"
-        "$HOME/.cache/ms-playwright|ms-playwright"
-        "$HOME/.cache/puppeteer|puppeteer"
-        "$HOME/.cache/Cypress|cypress"
-        "$HOME/.cache/composer|composer"
-        "$HOME/.composer/cache|composer-home"
-        "$HOME/.cache/cloud-code|cloud-code"
-        "$HOME/.cache/go-build|go-build"
-        "$HOME/gopath/pkg|gopath-pkg"
-    )
 
     echo "🗃️  Offloading existing package and browser caches..."
-    for spec in "${cache_specs[@]}"; do
+    for spec in "${CACHE_SPECS[@]}"; do
         source="${spec%%|*}"
         cache_name="${spec##*|}"
         link_directory "$source" "$STORE_ROOT/cache/$cache_name"
@@ -324,7 +330,7 @@ do_enforce() {
         count=$((count + 1))
     done < <(
         find "$search_path" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
-            \( -type d \( -name '.*' -o -name node_modules -o -name vendor -o \
+            \( -type d \( -name '.*' ! -name .worktrees -o -name node_modules -o -name vendor -o \
                 -name .venv -o -name target -o -name gopath \) -prune \) -o \
             \( -type f \( -name package.json -o -name composer.json -o -name pyproject.toml -o \
                 -name requirements.txt -o -name Pipfile -o -name uv.lock -o -name Cargo.toml -o \
@@ -434,6 +440,7 @@ restore_managed_link() {
     ln -s -- "$new_target" "$link_path"
     echo "🔧 Restored: $link_path -> $new_target"
 
+    [[ "$FIX_INSTALL" == true ]] || return 0
     if [[ "$target_name" == node_modules && -f "$project_path/package.json" ]]; then
         echo "📥 Running npm install in $project_path..."
         (cd -- "$project_path" && npm install)
@@ -450,13 +457,23 @@ restore_managed_link() {
 }
 
 do_fix() {
-    local requested_path="${1:-$HOME}"
+    local requested_path="$HOME"
     local search_path
     local count=0
     local skipped=0
     local failed=0
     local link_path
     local target
+    local spec
+    local argument
+
+    for argument in "$@"; do
+        case "$argument" in
+            --no-install) FIX_INSTALL=false ;;
+            -*) fail "unknown fix option: $argument"; return 1 ;;
+            *) requested_path="$argument" ;;
+        esac
+    done
 
     search_path="$(canonical_directory "$requested_path")"
     echo "🛠️  Scanning for broken managed symlinks in $search_path..."
@@ -473,9 +490,23 @@ do_fix() {
             esac
         fi
     done < <(find "$search_path" -mindepth 1 -maxdepth "$SCAN_DEPTH" \
-        \( -type d \( -name '.*' -o -name gopath \) -prune \) -o \
+        \( -type d \( -name '.*' ! -name .worktrees -o -name gopath \) -prune \) -o \
         \( -name node_modules -o -name vendor -o -name .venv -o -name target -o -name .next \) \
         -type l -print0 2>/dev/null)
+
+    # Cache links live in hidden directories that the project scan skips.
+    if [[ "$search_path" == "$HOME" ]]; then
+        for spec in "${CACHE_SPECS[@]}"; do
+            link_path="${spec%%|*}"
+            [[ -L "$link_path" && ! -e "$link_path" ]] || continue
+            target="$(readlink -- "$link_path")"
+            is_managed_target "$target" || continue
+            mkdir -p -- "$target"
+            chmod 700 -- "$STORE_ROOT" 2>/dev/null || true
+            echo "🔧 Restored cache: $link_path -> $target"
+            count=$((count + 1))
+        done
+    fi
 
     echo "✅ Restored $count target(s); skipped $skipped unmanaged link(s)."
     [[ "$failed" -eq 0 ]] || fail "$failed target(s) could not be restored"
@@ -507,7 +538,7 @@ do_scan() {
         fi
     done < <(
         find "$search_path" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
-            \( -type d \( -name '.*' ! -name .venv -o -name gopath \) -prune \) -o \
+            \( -type d \( -name '.*' ! -name .venv ! -name .worktrees -o -name gopath \) -prune \) -o \
             \( -type d \( -name node_modules -o -name vendor -o -name .venv -o -name target -o -name .next \) \
                 -print0 -prune \) -o \
             \( -type l \( -name node_modules -o -name vendor -o -name .venv -o -name target -o -name .next \) \
@@ -563,6 +594,98 @@ project_supports_target() {
     esac
 }
 
+# ---------------------------------------------------------------------------
+# Prune reporting: one heading per step that found something, one aligned line
+# per item, a progress bar on interactive terminals, and a final summary.
+# ---------------------------------------------------------------------------
+PRUNE_ITEMS=0
+PRUNE_KIB=0
+PROGRESS_TTY=false
+PROGRESS_STEP=0
+PROGRESS_TOTAL=0
+PROGRESS_LABEL=""
+STEP_HEADING_SHOWN=false
+
+human_size() {
+    numfmt --to=iec --suffix=B "$(($1 * 1024))" 2>/dev/null || printf '%sK' "$1"
+}
+
+display_path() {
+    case "$1" in
+        "$HOME") printf '~' ;;
+        "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+path_kib() {
+    local usage
+    usage="$(du -sk -- "$1" 2>/dev/null || true)"
+    usage="${usage%%[[:space:]]*}"
+    printf '%s' "${usage:-0}"
+}
+
+progress_clear() {
+    if [[ "$PROGRESS_TTY" == true ]]; then
+        printf '\r\033[K' >&2
+    fi
+}
+
+progress_draw() {
+    [[ "$PROGRESS_TTY" == true ]] || return 0
+    local width=24
+    local filled=$(((PROGRESS_STEP - 1) * width / PROGRESS_TOTAL))
+    local done_bar
+    local todo_bar
+    printf -v done_bar '%*s' "$filled" ''
+    printf -v todo_bar '%*s' "$((width - filled))" ''
+    printf '\r\033[K▕%s%s▏ %d/%d %s' "${done_bar// /█}" "${todo_bar// /░}" \
+        "$PROGRESS_STEP" "$PROGRESS_TOTAL" "$PROGRESS_LABEL" >&2
+    if ((PRUNE_ITEMS > 0)); then
+        printf ' · %d found' "$PRUNE_ITEMS" >&2
+    fi
+}
+
+# Print a log line without tearing the progress bar.
+prune_log() {
+    progress_clear
+    printf '%s\n' "$*"
+    progress_draw
+}
+
+prune_heading() {
+    if [[ "$STEP_HEADING_SHOWN" == false ]]; then
+        STEP_HEADING_SHOWN=true
+        prune_log "▸ $PROGRESS_LABEL"
+    fi
+}
+
+prune_warn() {
+    prune_heading
+    prune_log "  ⚠️  $*"
+}
+
+# prune_record <action> <label> <KiB> [size text]
+prune_record() {
+    local size_text="${4:-$(human_size "$3")}"
+    prune_heading
+    PRUNE_ITEMS=$((PRUNE_ITEMS + 1))
+    PRUNE_KIB=$((PRUNE_KIB + $3))
+    prune_log "$(printf '  %-8s %-58s %8s' "$1" "$2" "$size_text")"
+}
+
+# prune_remove <path> [label]
+prune_remove() {
+    local path="$1"
+    local label="${2:-$(display_path "$1")}"
+    local kib
+    kib="$(path_kib "$path")"
+    if [[ "$DRY_RUN" == false ]]; then
+        rm -rf -- "$path"
+    fi
+    prune_record remove "$label" "$kib"
+}
+
 prune_dependencies() {
     local search_root="$1"
     local target_path
@@ -574,30 +697,42 @@ prune_dependencies() {
     local relative_target
     local store_name
     local manifest
+    local spec
+    local kib
     declare -A referenced_stores=()
-    PRUNE_STEP_COUNT=0
 
-    echo "📦 Offloading persistent dependency directories..."
     while IFS= read -r -d '' target_path; do
         project_path="$(dirname -- "$target_path")"
         target_name="$(basename -- "$target_path")"
         project_supports_target "$project_path" "$target_name" || continue
         if [[ ! -w "$project_path" ]]; then
-            echo "⚠️  Skipping non-writable dependency: $target_path"
+            prune_warn "Skipping non-writable dependency: $(display_path "$target_path")"
             continue
         fi
+        kib="$(path_kib "$target_path")"
         store="$(get_project_tmp_store "$(canonical_directory "$project_path")")"
         if [[ "$DRY_RUN" == false ]]; then
             ensure_project_store "$store" "$project_path"
         fi
-        link_target "$project_path" "$target_name" "$store"
-        PRUNE_STEP_COUNT=$((PRUNE_STEP_COUNT + 1))
+        link_target "$project_path" "$target_name" "$store" >/dev/null
+        prune_record offload "$(display_path "$target_path")" "$kib"
     done < <(
         find "$search_root" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
             \( -type d \( -name node_modules -o -name vendor -o -name .venv -o \
                 -name target -o -name .next \) -print0 -prune \) -o \
-            \( -type d \( -name '.*' -o -name gopath \) -prune \) 2>/dev/null
+            \( -type d \( -name '.*' ! -name .worktrees -o -name gopath \) -prune \) 2>/dev/null
     )
+
+    # Caches that tools recreated as real directories are offloaded again.
+    if [[ "$search_root" == "$HOME" ]]; then
+        for spec in "${CACHE_SPECS[@]}"; do
+            target_path="${spec%%|*}"
+            [[ -d "$target_path" && ! -L "$target_path" ]] || continue
+            kib="$(path_kib "$target_path")"
+            link_directory "$target_path" "$STORE_ROOT/cache/${spec##*|}" >/dev/null
+            prune_record offload "$(display_path "$target_path")" "$kib"
+        done
+    fi
 
     # Mark stores referenced by managed project links.
     while IFS= read -r -d '' link_path; do
@@ -629,7 +764,7 @@ prune_dependencies() {
         referenced_stores["$store"]=1
     done < <(
         find "$search_root" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
-            \( -type d \( -name '.*' -o -name node_modules -o -name vendor -o \
+            \( -type d \( -name '.*' ! -name .worktrees -o -name node_modules -o -name vendor -o \
                 -name .venv -o -name target -o -name gopath \) -prune \) -o \
             \( -type f \( -name package.json -o -name composer.json -o -name pyproject.toml -o \
                 -name requirements.txt -o -name Pipfile -o -name uv.lock -o -name Cargo.toml -o \
@@ -640,7 +775,6 @@ prune_dependencies() {
     # The store is per-user but can serve several projects. Only a home-wide
     # prune has enough visibility to safely classify an immediate child orphan.
     if [[ "$search_root" == "$HOME" && -d "$STORE_ROOT" ]]; then
-        echo "🧹 Removing unreferenced temporary dependency stores..."
         while IFS= read -r -d '' store; do
             local marker="$store/.nodetmp-project"
             local recorded_project
@@ -663,13 +797,7 @@ prune_dependencies() {
                 done
             fi
             [[ -n "${referenced_stores[$store]+present}" ]] && continue
-            if [[ "$DRY_RUN" == true ]]; then
-                echo "[dry-run] Would remove orphaned dependency store: $store"
-            else
-                rm -rf -- "$store"
-                echo "🧹 Removed orphaned dependency store: $store"
-            fi
-            PRUNE_STEP_COUNT=$((PRUNE_STEP_COUNT + 1))
+            prune_remove "$store" "orphaned store $(basename -- "$store")"
         done < <(find "$STORE_ROOT" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
     fi
 }
@@ -681,8 +809,7 @@ prune_versioned_binaries() {
     local releases_dir
     local current_target
     local release
-    local nvm_cache="$search_root/.nvm/.cache"
-    PRUNE_STEP_COUNT=0
+    local claude_versions="$search_root/.local/share/claude/versions"
 
     # Every Codex package channel has its own releases/ and current symlink.
     # Discover them rather than special-casing only the standalone CLI.
@@ -693,80 +820,183 @@ prune_versioned_binaries() {
             current_target="$(readlink -f -- "$package_dir/current" 2>/dev/null || true)"
             if [[ -z "$current_target" || ! -d "$current_target" || \
                   "$current_target" != "$releases_dir"/* ]]; then
-                echo "⚠️  Skipping versioned package with no valid current release: $package_dir"
+                prune_warn "Skipping $(display_path "$package_dir"); no valid current release"
                 continue
             fi
             while IFS= read -r -d '' release; do
                 [[ "$release" == "$current_target" ]] && continue
-                if [[ "$DRY_RUN" == true ]]; then
-                    echo "[dry-run] Would remove superseded $(basename -- "$package_dir") release: $release"
-                else
-                    rm -rf -- "$release"
-                    echo "🧹 Removed superseded $(basename -- "$package_dir") release: $(basename -- "$release")"
-                fi
-                PRUNE_STEP_COUNT=$((PRUNE_STEP_COUNT + 1))
+                prune_remove "$release" "codex $(basename -- "$package_dir") $(basename -- "$release")"
             done < <(find "$releases_dir" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
         done < <(find "$packages_root" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
     fi
 
+    # Claude Code keeps every downloaded version; only the launcher target is live.
+    if [[ -d "$claude_versions" ]]; then
+        current_target="$(readlink -f -- "$search_root/.local/bin/claude" 2>/dev/null || true)"
+        if [[ -z "$current_target" || ! -f "$current_target" || \
+              "$current_target" != "$claude_versions"/* ]]; then
+            prune_warn "Skipping Claude Code versions; ~/.local/bin/claude has no valid target"
+        else
+            while IFS= read -r -d '' release; do
+                [[ "$release" == "$current_target" ]] && continue
+                prune_remove "$release" "claude $(basename -- "$release")"
+            done < <(find "$claude_versions" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+        fi
+    fi
+
     # NVM keeps downloaded archives after installation. Installed Node versions
     # remain untouched; only the reproducible download cache is removed.
-    if [[ -d "$nvm_cache" ]]; then
-        if [[ "$DRY_RUN" == true ]]; then
-            echo "[dry-run] Would remove NVM download cache: $nvm_cache"
-        else
-            rm -rf -- "$nvm_cache"
-            echo "🧹 Removed NVM download cache: $nvm_cache"
-        fi
-        PRUNE_STEP_COUNT=$((PRUNE_STEP_COUNT + 1))
+    if [[ -d "$search_root/.nvm/.cache" ]]; then
+        prune_remove "$search_root/.nvm/.cache" "nvm download cache"
     fi
 }
 
 prune_docker() {
     local -a docker_command=(docker)
-    PRUNE_STEP_COUNT=0
+    local kind
+    local output
+    local reclaimed
+    local line
 
     command -v docker >/dev/null 2>&1 || return 0
     if ! docker info >/dev/null 2>&1; then
         if command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then
             docker_command=(sudo -n docker)
         else
-            echo "⚠️  Skipping Docker prune; the daemon is not accessible."
+            prune_warn "Skipping Docker; the daemon is not accessible"
             return 0
         fi
     fi
 
     if [[ "$DRY_RUN" == true ]]; then
-        echo "[dry-run] Would prune all Docker images unused by containers and all build cache."
-        "${docker_command[@]}" system df 2>/dev/null || true
+        prune_heading
+        while IFS= read -r line; do
+            prune_log "  $line"
+        done < <("${docker_command[@]}" system df 2>/dev/null || true)
         return 0
     fi
 
-    echo "🐳 Pruning Docker images unused by containers..."
-    if "${docker_command[@]}" image prune --all --force; then
-        PRUNE_STEP_COUNT=$((PRUNE_STEP_COUNT + 1))
-    else
-        echo "⚠️  Docker image prune failed; continuing with local cleanup." >&2
+    # Docker space is on the root filesystem, so it does not count toward $HOME.
+    for kind in image builder; do
+        if ! output="$("${docker_command[@]}" "$kind" prune --all --force 2>&1)"; then
+            prune_warn "docker $kind prune failed"
+            continue
+        fi
+        reclaimed="$(sed -n -E 's/^Total( reclaimed space)?:[[:space:]]*//p' <<<"$output" | tail -n 1)"
+        prune_record docker "unused ${kind}s" 0 "${reclaimed:-0B}"
+    done
+}
+
+# CodeOSS / VS Code IDE logs are regenerated each session.
+prune_editor_logs() {
+    local editor_logs="$1/.codeoss/data/logs"
+    local kib
+    [[ -n "$(find "$editor_logs" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]] || return 0
+    kib="$(path_kib "$editor_logs")"
+    if [[ "$DRY_RUN" == false ]]; then
+        find "$editor_logs" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
     fi
-    echo "🐳 Pruning Docker build cache..."
-    if "${docker_command[@]}" builder prune --all --force; then
-        PRUNE_STEP_COUNT=$((PRUNE_STEP_COUNT + 1))
-    else
-        echo "⚠️  Docker builder prune failed; continuing with local cleanup." >&2
+    prune_record clear "$(display_path "$editor_logs")" "$kib"
+}
+
+# zcompdump files from previous Cloud Shell hostnames.
+prune_zcompdump() {
+    local current_host
+    local path
+    current_host="$(hostname 2>/dev/null || true)"
+    while IFS= read -r -d '' path; do
+        [[ "$(basename -- "$path")" == ".zcompdump-${current_host}-"* ]] && continue
+        prune_remove "$path"
+    done < <(find "$1" -maxdepth 1 -name '.zcompdump-*' -print0 2>/dev/null)
+}
+
+# A dev_tmp_store that leaked onto persistent $HOME instead of /tmp.
+prune_leaked_store() {
+    local leaked_store="$1/tmp/dev_tmp_store"
+    [[ -d "$leaked_store" && "$leaked_store" != "$STORE_ROOT" ]] || return 0
+    prune_remove "$leaked_store"
+    if [[ "$DRY_RUN" == false ]]; then
+        rmdir -- "$(dirname -- "$leaked_store")" 2>/dev/null || true
     fi
+}
+
+# Python bytecode and tool caches are always regenerated. They are grouped per
+# repository so one project does not flood the log with dozens of lines.
+prune_python_caches() {
+    local path
+    local group
+    local kib
+    declare -A group_count=()
+    declare -A group_kib=()
+
+    while IFS= read -r -d '' path; do
+        group="$(git -C "$(dirname -- "$path")" rev-parse --show-toplevel 2>/dev/null || dirname -- "$path")"
+        kib="$(path_kib "$path")"
+        if [[ "$DRY_RUN" == false ]]; then
+            rm -rf -- "$path"
+        fi
+        group_count["$group"]=$((${group_count[$group]:-0} + 1))
+        group_kib["$group"]=$((${group_kib[$group]:-0} + kib))
+    done < <(
+        find "$1" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
+            \( -type d \( -name __pycache__ -o -name .pytest_cache -o -name .mypy_cache -o \
+                -name .ruff_cache \) -print0 -prune \) -o \
+            \( -type d \( -name '.*' ! -name .worktrees -o -name node_modules -o -name vendor -o \
+                -name .venv -o -name target -o -name gopath \) -prune \) 2>/dev/null
+    )
+
+    for group in "${!group_count[@]}"; do
+        prune_record remove "$(display_path "$group") (${group_count[$group]} cache dirs)" \
+            "${group_kib[$group]}"
+    done
+}
+
+# Reproducible build output, but only when the owning Git repository says it
+# is ignored. This avoids deleting tracked release artifacts or an unrelated
+# directory that merely happens to share a build-output name.
+prune_build_outputs() {
+    local path
+    local repo_root
+    local relative_path
+
+    command -v git >/dev/null 2>&1 || return 0
+    while IFS= read -r -d '' path; do
+        repo_root="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null || true)"
+        [[ -n "$repo_root" && "$path" == "$repo_root"/* ]] || continue
+        relative_path="${path#"$repo_root"/}"
+        git -C "$repo_root" check-ignore -q -- "$relative_path" || continue
+        # Empty placeholders free nothing and only add log noise.
+        [[ -n "$(find "$path" -mindepth 1 -print -quit 2>/dev/null)" ]] || continue
+        prune_remove "$path"
+    done < <(
+        find "$1" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
+            \( -type d \( -name dist -o -name build -o -name coverage -o -name .turbo -o \
+                -name .parcel-cache \) -print0 -prune \) -o \
+            \( -type d \( -name '.*' ! -name .worktrees -o -name node_modules -o -name vendor -o \
+                -name .venv -o -name target -o -name gopath \) -prune \) 2>/dev/null
+    )
+}
+
+home_free_kib() {
+    df -Pk -- "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'
 }
 
 # Prune items that grow unboundedly on persistent $HOME storage but are safe to
 # delete or offload: unused Docker data, project dependencies, superseded binary
-# releases, editor logs, stale shell caches, leaked stores, and ignored builds.
+# releases, editor logs, stale shell caches, leaked stores, Python caches, and
+# ignored builds.
 do_prune() {
     local search_root="$HOME"
     local include_docker=true
     local include_dependencies=true
     local include_binaries=true
-    local freed=0
-    local path
     local argument
+    local step
+    local total_items=0
+    local total_kib=0
+    local free_before
+    local free_after
+    local -a steps=()
 
     for argument in "$@"; do
         case "$argument" in
@@ -781,104 +1011,57 @@ do_prune() {
 
     search_root="$(canonical_directory "$search_root")"
 
-    echo "✂️  Pruning stale data under $search_root..."
-
-    # 1. Superseded versioned binaries and reproducible runtime archives.
     if [[ "$include_binaries" == true ]]; then
-        prune_versioned_binaries "$search_root"
-        freed=$((freed + PRUNE_STEP_COUNT))
+        steps+=("prune_versioned_binaries|Superseded binaries")
     fi
-
-    # 2. Persistent dependencies are offloaded; unreferenced temp stores are
-    # removed only when the entire home tree is in scope.
     if [[ "$include_dependencies" == true ]]; then
-        prune_dependencies "$search_root"
-        freed=$((freed + PRUNE_STEP_COUNT))
+        steps+=("prune_dependencies|Dependencies and caches")
     fi
-
-    # 3. Docker is machine-wide, so run it only for the default home-wide prune.
+    # Docker is machine-wide, so run it only for the default home-wide prune.
     if [[ "$include_docker" == true && "$search_root" == "$HOME" ]]; then
-        prune_docker
-        freed=$((freed + PRUNE_STEP_COUNT))
+        steps+=("prune_docker|Docker")
     fi
-
-    # 4. CodeOSS / VS Code IDE log directory (regenerated each session).
-    local editor_logs="$search_root/.codeoss/data/logs"
-    if [[ -d "$editor_logs" ]]; then
-        if [[ "$DRY_RUN" == true ]]; then
-            echo "[dry-run] Would clear editor logs: $editor_logs"
-        else
-            rm -rf -- "$editor_logs/"*
-            echo "🧹 Cleared editor logs: $editor_logs"
-            freed=$((freed + 1))
-        fi
-    fi
-
-    # 5. Stale zcompdump files from previous Cloud Shell hostnames.
-    #    Pattern: ~/.zcompdump-<hostname>-* (hostname differs from current host).
-    local current_host
-    current_host="$(hostname 2>/dev/null || true)"
-    while IFS= read -r -d '' path; do
-        local fname
-        fname="$(basename -- "$path")"
-        # Skip the current host's file.
-        [[ "$fname" == ".zcompdump-${current_host}-"* ]] && continue
-        if [[ "$DRY_RUN" == true ]]; then
-            echo "[dry-run] Would remove stale zcompdump: $path"
-        else
-            rm -f -- "$path"
-            echo "🧹 Removed stale zcompdump: $fname"
-            freed=$((freed + 1))
-        fi
-    done < <(find "$search_root" -maxdepth 1 -name '.zcompdump-*' -print0 2>/dev/null)
-
-    # 6. dev_tmp_store leaked onto persistent $HOME (should live in /tmp).
-    #    Only remove if it is NOT the configured STORE_ROOT.
-    local leaked_store="$search_root/tmp/dev_tmp_store"
-    if [[ -d "$leaked_store" && "$leaked_store" != "$STORE_ROOT" ]]; then
-        if [[ "$DRY_RUN" == true ]]; then
-            echo "[dry-run] Would remove leaked persistent tmp store: $leaked_store"
-        else
-            rm -rf -- "$leaked_store"
-            # Remove parent ~/tmp if now empty.
-            rmdir -- "$(dirname -- "$leaked_store")" 2>/dev/null || true
-            echo "🧹 Removed leaked persistent tmp store: $leaked_store"
-            freed=$((freed + 1))
-        fi
-    fi
-
-    # 7. Reproducible dist output, but only when the owning Git repository says
-    #    it is ignored. This avoids deleting tracked release artifacts or an
-    #    unrelated directory that merely happens to be named dist.
-    local repo_root
-    local relative_path
-    while IFS= read -r -d '' path; do
-        repo_root="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null || true)"
-        [[ -n "$repo_root" && "$path" == "$repo_root"/* ]] || continue
-        relative_path="${path#"$repo_root"/}"
-        if ! git -C "$repo_root" check-ignore -q -- "$relative_path"; then
-            continue
-        fi
-        if [[ "$DRY_RUN" == true ]]; then
-            echo "[dry-run] Would remove ignored dist build output: $path"
-        else
-            rm -rf -- "$path"
-            echo "🧹 Removed ignored dist build output: $path"
-            freed=$((freed + 1))
-        fi
-    done < <(
-        if command -v git >/dev/null 2>&1; then
-            find "$search_root" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
-                \( -type d \( -name '.*' -o -name node_modules -o -name vendor -o \
-                    -name .venv -o -name target -o -name gopath \) -prune \) -o \
-                \( -type d -name dist -print0 -prune \) 2>/dev/null
-        fi
+    steps+=(
+        "prune_editor_logs|Editor logs"
+        "prune_zcompdump|Stale zcompdump files"
+        "prune_leaked_store|Leaked temp store"
+        "prune_python_caches|Python caches"
+        "prune_build_outputs|Ignored build output"
     )
 
+    if [[ -t 1 && -t 2 ]]; then
+        PROGRESS_TTY=true
+    fi
     if [[ "$DRY_RUN" == true ]]; then
-        echo "✅ Dry-run prune complete."
+        echo "✂️  Prune dry run for $(display_path "$search_root"); nothing is changed."
     else
-        echo "✅ Prune complete; $freed item(s) removed."
+        echo "✂️  Pruning $(display_path "$search_root")"
+    fi
+    free_before="$(home_free_kib "$search_root")"
+
+    PROGRESS_STEP=0
+    PROGRESS_TOTAL="${#steps[@]}"
+    for step in "${steps[@]}"; do
+        PROGRESS_STEP=$((PROGRESS_STEP + 1))
+        PROGRESS_LABEL="${step#*|}"
+        PRUNE_ITEMS=0
+        PRUNE_KIB=0
+        STEP_HEADING_SHOWN=false
+        progress_draw
+        "${step%%|*}" "$search_root"
+        total_items=$((total_items + PRUNE_ITEMS))
+        total_kib=$((total_kib + PRUNE_KIB))
+    done
+    progress_clear
+
+    if [[ "$total_items" -eq 0 ]]; then
+        echo "✅ Nothing to prune."
+    elif [[ "$DRY_RUN" == true ]]; then
+        echo "✅ Dry run: $total_items item(s), $(human_size "$total_kib") reclaimable."
+    else
+        free_after="$(home_free_kib "$search_root")"
+        echo "✅ Pruned $total_items item(s), $(human_size "$total_kib")." \
+            "Free space: $(human_size "${free_before:-0}") → $(human_size "${free_after:-0}")."
     fi
 }
 

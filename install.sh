@@ -225,11 +225,14 @@ if command -v service >/dev/null 2>&1; then
     sudo service nginx start || true
 fi
 
-# 1g. Optional Node-based tokless tools for Antigravity (agy)
+# 1g. Optional Node-based tokless tools for Claude Code, Codex, and Antigravity (agy)
 if [ "$INSTALL_NODE_TOOLS" = true ]; then
-    echo "⚡ Installing optional Node-based tokless tools for Antigravity..."
+    echo "⚡ Installing and wiring tokless (codegraph, context-mode, rtk, caveman, headroom, projectmem) for claude, codex, and antigravity..."
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL https://raw.githubusercontent.com/HoangP8/tokless/main/scripts/install.sh | bash -s -- --agents antigravity --yes || true
+        curl -fsSL https://raw.githubusercontent.com/HoangP8/tokless/main/scripts/install.sh | bash -s -- --agents claude,codex,antigravity --yes || true
+    fi
+    if command -v tokless >/dev/null 2>&1; then
+        tokless --agents claude,codex,antigravity --no-project || true
     fi
 else
     echo "⏭️ Skipping optional Node-based tools; pass -n to install them."

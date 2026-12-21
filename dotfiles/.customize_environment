@@ -37,8 +37,11 @@ if [ ! -f /usr/local/bin/cloudflared ]; then
     curl -L -s https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared
 fi
 
-# Recreate ephemeral dependency/cache targets after the Cloud Shell VM resets.
-# This does not install packages; normal npm/composer/uv commands populate /tmp.
-if [ -n "${SUDO_USER:-}" ]; then
-    su - "$SUDO_USER" -c 'if [ -x "$HOME/.local/bin/nodetmp" ]; then "$HOME/.local/bin/nodetmp" enforce "$HOME"; fi' || true
-fi
+# Recreate /tmp targets for every managed dependency and cache symlink so
+# npm/composer/uv can write through them right after a VM recycle. This does
+# not install packages; normal npm/composer/uv commands repopulate /tmp.
+for user_home in /home/*; do
+    [ -x "$user_home/.local/bin/nodetmp" ] || continue
+    runuser -u "$(stat -c %U "$user_home")" -- env HOME="$user_home" \
+        "$user_home/.local/bin/nodetmp" fix --no-install >>/var/log/nodetmp-boot.log 2>&1 || true
+done

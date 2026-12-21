@@ -15,7 +15,7 @@ Existing tools do most of this. Reuse them and don't write new cleanup code:
 | Tool | Does |
 |------|------|
 | `nodetmp` (`~/.local/bin/nodetmp`) | Moves `node_modules`, `vendor`, `.venv`, `target`, `.next` and package caches to `/tmp/dev_tmp_store/$UID` and leaves symlinks. Also repairs broken links and prunes builds and old binaries. Run `nodetmp help` for details. |
-| `~/.customize_environment` | Cloud Shell runs this as root at each VM boot. It reinstalls system packages (zsh, tailscale) and recreates `/tmp` cache targets. Put new `apt` tools here. Do not install them by hand: a manual install is lost on the next VM recycle. Log: `/var/log/customize_environment`. |
+| `~/.customize_environment` | Cloud Shell runs this as root at each VM boot. It reinstalls system packages (zsh, tailscale) and runs `nodetmp fix --no-install`, which recreates the `/tmp` targets of every managed project and cache link. Put new `apt` tools here. Do not install them by hand: a manual install is lost on the next VM recycle. Log: `/var/log/customize_environment`. |
 | `scripts/worktrees.sh` (this skill) | Fetches, fast-forwards the local base branch, and removes clean worktrees whose work is already in the base branch. |
 
 ## Workflow
@@ -27,16 +27,16 @@ Run each step as a dry run first. Show the user what will go. Then apply.
    Use bash or `setopt nullglob` for the glob. In zsh, a glob with no match
    aborts the whole command.
 2. **Offload dependencies.** Run `nodetmp enforce --dry-run`, then
-   `nodetmp enforce`. Warning: `enforce` skips hidden directories, so it never
-   reaches worktrees under `.worktrees/`. Run `nodetmp enforce <worktree-path>`
-   for each worktree, or right after you create one, before `npm install` /
-   `composer install`.
+   `nodetmp enforce`. `enforce` skips hidden directories except `.worktrees/`.
+   For a worktree elsewhere, run `nodetmp enforce <worktree-path>` right after
+   you create it, before `npm install` / `composer install`.
 3. **Prune.** Run `nodetmp prune --dry-run`, then `nodetmp prune`. The prune
-   does not handle these:
-   - Old Claude Code versions. Keep only the target of `~/.local/bin/claude`:
-     `cur=$(readlink -f ~/.local/bin/claude); for v in ~/.local/share/claude/versions/*; do [[ $v != "$cur" ]] && rm -f "$v"; done`
-     A running session keeps its old binary's space until the session exits.
-   - `__pycache__`: `find ~/work -xdev -type d -name __pycache__ -prune -exec rm -rf {} +`
+   removes superseded Codex releases and old Claude Code versions (it keeps
+   the target of `~/.local/bin/claude`), offloads real dependency dirs and
+   caches that tools recreated in home, removes Python caches (`__pycache__`,
+   `.pytest_cache`, `.mypy_cache`, `.ruff_cache`) and git-ignored `dist`,
+   `build`, `coverage`, `.turbo`, `.parcel-cache`. A running session keeps its
+   old binary's space until the session exits. The prune does not handle these:
    - Ask before you delete these:
      - `~/.cache/huggingface`: models that the headroom proxy loads.
      - `~/.local/share/tokless`: the proxy runtime.
@@ -59,7 +59,8 @@ Run each step as a dry run first. Show the user what will go. Then apply.
 ## After a VM recycle
 
 Symptoms: `node_modules` and similar links point at missing `/tmp` paths, and
-`npm`/`php`/`python` fail. Run `nodetmp fix`, then reinstall in each project
+`npm`/`php`/`python` fail. The boot script normally repairs the links. If not,
+run `nodetmp fix --no-install` (plain `nodetmp fix` also reinstalls), then reinstall in each project
 (`npmi`, `composer install`, `pyvenv` / `uv sync`).
 
 ## Cache redirects

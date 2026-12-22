@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Copy files between Cloud Shell instances with rsync over (Tailscale) SSH.
+
+set -euo pipefail
+
+show_help() {
+    cat <<'HELP'
+Usage: shellsync [--apply] SOURCE DEST [rsync options]
+
+Previews the transfer; pass --apply to copy. One side may be user@host:path.
+As with rsync, a trailing slash on SOURCE copies its contents.
+
+  shellsync ~/work/app/ me@shell-two:work/app/            # preview push
+  shellsync --apply ~/work/app/ me@shell-two:work/app/    # push
+  shellsync --apply me@shell-two:dump.sql ~/              # pull
+
+Never deletes files, and never overwrites a file that is newer at DEST.
+Skips .git, node_modules, .venv, .next, and links that point outside SOURCE,
+such as nodetmp links into /tmp. To include one: SOURCE DEST --include=.git
+HELP
+}
+
+dry_run=(--dry-run)
+case "${1:-}" in
+    -h|--help) show_help; exit 0 ;;
+    --apply) dry_run=(); shift ;;
+esac
+if [[ $# -lt 2 || "$1" == -* || "$2" == -* ]]; then
+    show_help >&2
+    exit 2
+fi
+command -v rsync >/dev/null 2>&1 || {
+    echo "shellsync: rsync is missing; run: sudo apt-get install -y rsync" >&2
+    exit 1
+}
+
+source_path="$1"
+destination="$2"
+shift 2
+# Caller options come first because rsync uses the first matching filter.
+rsync -azi --update --partial --mkpath --safe-links --protect-args "${dry_run[@]}" "$@" \
+    --exclude=.git --exclude=node_modules --exclude=.venv --exclude=.next \
+    -- "$source_path" "$destination"
+[[ "${#dry_run[@]}" -eq 0 ]] || echo "Preview only; nothing copied. Add --apply to copy."

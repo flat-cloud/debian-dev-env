@@ -6,7 +6,7 @@ This repository locks in and automates the restoration of a personalized Linux/C
 - **Shell**: Zsh + Oh My Zsh
 - **Theme**: Powerlevel10k (Lean / Pure style with instant prompt)
 - **Plugins**: `git`, `zsh-autosuggestions`, `zsh-syntax-highlighting`
-- **CLI Tools**: `jq`, `htop`, `fzf`, `ripgrep`, `tree`, `tmux`, `gh` (GitHub CLI)
+- **CLI Tools**: `jq`, `htop`, `fzf`, `ripgrep`, `tree`, `tmux`, `rsync`, `gh` (GitHub CLI)
 - **Database**: `postgresql` (PostgreSQL 16 service & `psql` client)
 - **Web Server**: `nginx` (Reverse proxy & web server)
 - **AI Agent Optimization** (optional, `-n`): `tokless` (Unified token-saving suite for Antigravity `agy`: `rtk`, `caveman`, `codegraph`, `context-mode`)
@@ -90,16 +90,28 @@ The cache setup is active in both login Bash and Zsh. It covers npm, pnpm, Yarn,
 
 `install.sh` copies `claude/skills/cloudshell` to `~/.claude/skills/cloudshell`. The skill tells Claude Code how to reclaim home storage with `nodetmp`, prune old Claude Code versions, and declutter Git worktrees. Its `scripts/worktrees.sh [--apply] [repo...]` fetches each repo under `~/work`, fast-forwards the local base branch (staging, develop, main, or master; override with `BASE=`), and removes clean worktrees already merged, rebased, or squash-merged into it. It runs as a dry run unless `--apply` is given.
 
+### Transfers between instances: `shellsync`
+
+`shellsync` copies files between Cloud Shell instances with rsync over Tailscale SSH. Both instances must be awake, on the same tailnet, and have `rsync` installed. Once per instance, run `sudo tailscale up --ssh` to log in, then `tailscale set --hostname=<unique-name>`.
+
+```bash
+shellsync ~/work/app/ USER@shell-two:work/app/            # Preview
+shellsync --apply ~/work/app/ USER@shell-two:work/app/    # Copy
+```
+
+It never deletes files or overwrites newer ones at the destination. It skips `.git`, `node_modules`, `.venv`, `.next`, and links that point outside the source, such as `nodetmp` links. Run `shellsync --help` for details. Never copy `~/.tailscale` between instances; it holds the machine's private identity.
+
 ### Development checks
 
 Run the dependency-free regression suite before changing `nodetmp`:
 
 ```bash
-bash -n bin/nodetmp install.sh claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment tests/*.sh
+bash -n bin/nodetmp bin/shellsync install.sh claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment tests/*.sh
 sh -n dotfiles/dependency-cache-env.sh
 zsh -n dotfiles/.zshrc dotfiles/.p10k.zsh
 ./tests/install_options_test.sh
 ./tests/nodetmp_test.sh
 ./tests/install_deploy_test.sh
 ./tests/worktrees_test.sh
+./tests/shellsync_test.sh
 ```

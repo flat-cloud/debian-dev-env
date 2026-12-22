@@ -79,9 +79,9 @@ fi
 
 # If running as root or sudo is available, install required packages immediately
 if command -v sudo >/dev/null 2>&1; then
-    echo "⚡ Installing system packages immediately (zsh, jq, htop, fzf, ripgrep, tree)..."
+    echo "⚡ Installing system packages immediately (zsh, jq, htop, fzf, ripgrep, tree, tmux, rsync)..."
     sudo apt-get update -q -y || true
-    sudo apt-get install -q -y zsh jq htop fzf ripgrep tree python3-pip python3-venv tmux || true
+    sudo apt-get install -q -y zsh jq htop fzf ripgrep tree python3-pip python3-venv tmux rsync || true
 fi
 
 # 1b. Optional Python CLI Tools Setup
@@ -201,6 +201,11 @@ if [ -f "$SCRIPT_DIR/bin/nodetmp" ]; then
         echo "⚠️ nodetmp could not offload everything; continuing setup."
 fi
 
+# Install shellsync for transfers between Cloud Shell instances
+if [ -f "$SCRIPT_DIR/bin/shellsync" ]; then
+    cp "$SCRIPT_DIR/bin/shellsync" "$HOME_DIR/.local/bin/shellsync"
+    chmod +x "$HOME_DIR/.local/bin/shellsync"
+fi
 
 # 1c-2. Claude Code skill for Cloud Shell storage management
 if [ -d "$SCRIPT_DIR/claude/skills/cloudshell" ]; then

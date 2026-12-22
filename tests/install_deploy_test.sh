@@ -45,6 +45,7 @@ output="$("$REPO_ROOT/install.sh" 2>&1)" || fail "installer aborted: $(tail -n 3
 for name in .zshrc .customize_environment; do
     cmp -s "$REPO_ROOT/dotfiles/$name" "$HOME/$name" || fail "$name was not deployed"
 done
+[[ -x "$HOME/.local/bin/shellsync" ]] || fail "shellsync was not installed"
 [[ "$(cat "$HOME"/.zshrc.bak.*)" == "my zshrc" ]] || fail ".zshrc was not backed up"
 [[ "$(cat "$HOME"/.customize_environment.bak.*)" == "my boot script" ]] || \
     fail ".customize_environment was not backed up"

@@ -16,6 +16,7 @@ apt-get update -q -y && apt-get install -q -y \
     python3-pip \
     python3-venv \
     tmux \
+    rsync \
     gh \
     postgresql \
     postgresql-contrib \

@@ -49,7 +49,10 @@ Run each step as a dry run first. Show the user what will go. Then apply.
      master, with `origin/` preferred. Override with `BASE=origin/staging`.
    - The script detects merge, rebase and squash merges.
    - The script never removes these worktrees: dirty, locked, outside `$HOME`
-     (for example, another session's scratchpad), or holding the base branch.
+     (for example, another session's scratchpad), holding the base branch, or
+     on a branch with no local commits of its own (fresh, or only checked out).
+   - The script lists ignored files (such as `.env`) that go with a worktree.
+     Show that list to the user before you run `--apply`.
    - The script prints the SHA of each deleted branch so the user can recover
      the branch.
    - For an unmerged worktree that is far behind base, suggest a rebase. Do not

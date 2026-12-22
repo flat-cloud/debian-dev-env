@@ -59,6 +59,22 @@ EOF
 chmod +x "$TEST_ROOT/bin/npm"
 export TEST_ROOT
 export PATH="$TEST_ROOT/bin:$PATH"
+
+# Home-wide prunes below reach Docker, so stub it before any nodetmp call.
+cat >"$TEST_ROOT/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$TEST_ROOT/docker-calls"
+case "$*" in
+    info) exit 0 ;;
+    "system df") printf 'TYPE TOTAL ACTIVE SIZE RECLAIMABLE\n'; exit 0 ;;
+    "image prune --all --force") exit 0 ;;
+    "builder prune --all --force") exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$TEST_ROOT/bin/docker"
+[[ "$(command -v docker)" == "$TEST_ROOT/bin/docker" ]] || fail "docker is not stubbed"
+
 "$NODETMP" help >/dev/null
 [[ ! -e "$TEST_ROOT/npm-calls" ]] || fail "help executed npm"
 
@@ -252,18 +268,7 @@ assert_file "$prune_project/node_modules/example"
 [[ ! -d "$orphan_store" ]] || fail "tagged orphan dependency store should have been removed"
 
 # Prune: Docker dry-run reports usage; a real run prunes only unused images and build cache.
-cat >"$TEST_ROOT/bin/docker" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$TEST_ROOT/docker-calls"
-case "$*" in
-    info) exit 0 ;;
-    "system df") printf 'TYPE TOTAL ACTIVE SIZE RECLAIMABLE\n'; exit 0 ;;
-    "image prune --all --force") exit 0 ;;
-    "builder prune --all --force") exit 0 ;;
-    *) exit 1 ;;
-esac
-EOF
-chmod +x "$TEST_ROOT/bin/docker"
+: >"$TEST_ROOT/docker-calls"
 "$NODETMP" prune "$HOME" --dry-run --no-deps --no-binaries >/dev/null
 docker_dry_calls="$(<"$TEST_ROOT/docker-calls")"
 assert_contains "system df" "$docker_dry_calls"
@@ -337,5 +342,55 @@ rm -f -- "$TEST_ROOT/npm-calls"
 assert_directory "$fix_project/node_modules"
 assert_directory "$HOME/.cache/pip"
 [[ ! -e "$TEST_ROOT/npm-calls" ]] || fail "fix --no-install ran npm"
+
+# Source directories named vendor/target stay put: without a manifest, and when
+# Git tracks their files even though a manifest exists.
+source_repo="$HOME/projects/source-repo"
+tracked_repo="$HOME/projects/tracked-repo"
+mkdir -p -- "$source_repo/vendor" "$source_repo/target" "$tracked_repo/vendor"
+printf '{}\n' >"$source_repo/package.json"
+printf 'source\n' | tee "$source_repo/vendor/lib.go" "$source_repo/target/x" "$tracked_repo/vendor/lib.php" >/dev/null
+printf '{}\n' >"$tracked_repo/composer.json"
+git -C "$tracked_repo" init -q
+git -C "$tracked_repo" add -A
+"$NODETMP" enforce "$HOME" >/dev/null 2>&1
+"$NODETMP" prune "$HOME" --no-docker --no-binaries >/dev/null
+for path in "$source_repo/vendor" "$source_repo/target" "$tracked_repo/vendor"; do
+    assert_directory "$path"
+    assert_not_symlink "$path"
+done
+
+# Read-only directories, as in Go's module cache, can be moved and replaced.
+rm -f -- "$HOME/gopath/pkg"
+for pass in 1 2; do
+    mkdir -p -- "$HOME/gopath/pkg/mod/x@v$pass"
+    printf 'module\n' >"$HOME/gopath/pkg/mod/x@v$pass/file"
+    chmod 555 "$HOME/gopath/pkg/mod/x@v$pass"
+    "$NODETMP" enforce "$HOME" >/dev/null 2>&1 || fail "read-only cache broke enforce"
+    assert_symlink "$HOME/gopath/pkg"
+    assert_file "$HOME/gopath/pkg/mod/x@v$pass/file"
+    rm -f -- "$HOME/gopath/pkg"
+done
+chmod -R u+w "$NODETMP_STORE_DIR"
+
+# Unmanaged links are reported, but the other targets, projects and caches are
+# still processed.
+mixed="$HOME/mixed"
+mkdir -p -- "$mixed/bad/vendor" "$mixed/good-a/node_modules" "$mixed/good-b/node_modules" "$HOME/user-cache"
+for name in bad good-a good-b; do printf '{}\n' >"$mixed/$name/package.json"; done
+printf '{}\n' >"$mixed/bad/composer.json"
+ln -s -- "$external" "$mixed/bad/node_modules"
+rm -f -- "$HOME/.npm" "$HOME/.cache/uv"
+ln -s -- "$HOME/user-cache" "$HOME/.npm"
+if "$NODETMP" enforce "$HOME" >"$TEST_ROOT/mixed.log" 2>&1; then
+    fail "enforce hid an unmanaged link failure"
+fi
+assert_contains "Enforcement complete" "$(<"$TEST_ROOT/mixed.log")"
+assert_equals "$external" "$(readlink -- "$mixed/bad/node_modules")"
+assert_equals "$HOME/user-cache" "$(readlink -- "$HOME/.npm")"
+assert_symlink "$mixed/bad/vendor"
+assert_symlink "$mixed/good-a/node_modules"
+assert_symlink "$mixed/good-b/node_modules"
+assert_symlink "$HOME/.cache/uv"
 
 echo "PASS: nodetmp regression tests"

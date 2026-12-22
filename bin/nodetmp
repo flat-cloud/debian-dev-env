@@ -83,6 +83,16 @@ fail() {
     return 1
 }
 
+# Run a command so that its failure neither exits the script nor disables
+# errexit inside it (as `if cmd` or `cmd ||` would). Sets ISOLATED_STATUS.
+ISOLATED_STATUS=0
+run_isolated() {
+    set +e
+    (set -e; "$@")
+    ISOLATED_STATUS=$?
+    set -e
+}
+
 canonical_directory() {
     local directory="$1"
     [[ -d "$directory" ]] || fail "directory does not exist: $directory"
@@ -129,7 +139,9 @@ get_project_targets() {
     if [[ -f "$project_path/package.json" || -e "$project_path/node_modules" || -L "$project_path/node_modules" ]]; then
         PROJECT_TARGETS+=(node_modules)
     fi
-    if [[ -f "$project_path/composer.json" || -e "$project_path/vendor" || -L "$project_path/vendor" ]]; then
+    # vendor and target are also common names for source directories, so a real
+    # directory needs its manifest before it counts as a dependency.
+    if [[ -f "$project_path/composer.json" || -L "$project_path/vendor" ]]; then
         PROJECT_TARGETS+=(vendor)
     fi
     if [[ -f "$project_path/pyproject.toml" || -f "$project_path/requirements.txt" || \
@@ -137,7 +149,7 @@ get_project_targets() {
           -e "$project_path/.venv" || -L "$project_path/.venv" ]]; then
         PROJECT_TARGETS+=(.venv)
     fi
-    if [[ -f "$project_path/Cargo.toml" || -e "$project_path/target" || -L "$project_path/target" ]]; then
+    if [[ -f "$project_path/Cargo.toml" || -L "$project_path/target" ]]; then
         PROJECT_TARGETS+=(target)
     fi
     if [[ -f "$project_path/next.config.js" || -f "$project_path/next.config.mjs" || \
@@ -168,6 +180,20 @@ is_legacy_ephemeral_target() {
     esac
 }
 
+# Go's module cache contains read-only directories, which defeat plain rm -rf.
+remove_tree() {
+    rm -rf -- "$1" 2>/dev/null && return 0
+    [[ -L "$1" ]] || chmod -R u+rwX -- "$1" 2>/dev/null || true
+    rm -rf -- "$1"
+}
+
+has_tracked_files() {
+    local project_path="$1"
+    local target_name="$2"
+    [[ -d "$project_path/$target_name" && ! -L "$project_path/$target_name" ]] || return 1
+    [[ -n "$(git -C "$project_path" ls-files -- "$target_name" 2>/dev/null)" ]]
+}
+
 copy_then_remove() {
     local source="$1"
     local destination="$2"
@@ -177,17 +203,17 @@ copy_then_remove() {
 
     # Copy first so a failed cross-filesystem transfer leaves the source intact.
     # Stage on the destination filesystem so stale temp contents cannot be merged.
-    rm -rf -- "$staging"
+    remove_tree "$staging"
     mkdir -p -- "$staging"
     if ! cp -a -- "$source/." "$staging/"; then
-        rm -rf -- "$staging"
+        remove_tree "$staging"
         fail "could not copy $source; the original directory was left untouched"
         return 1
     fi
 
-    rm -rf -- "$destination"
+    remove_tree "$destination"
     mv -- "$staging" "$destination"
-    rm -rf -- "$source"
+    remove_tree "$source"
 }
 
 link_directory() {
@@ -252,6 +278,10 @@ link_target() {
     local target_name="$2"
     local store="$3"
 
+    if has_tracked_files "$project_path" "$target_name"; then
+        echo "⚠️  Skipping $project_path/$target_name: it contains Git-tracked files" >&2
+        return 0
+    fi
     link_directory "$project_path/$target_name" "$store/$target_name"
 }
 
@@ -261,6 +291,7 @@ do_link() {
     local project_name
     local store
     local target_name
+    local failed=0
 
     project_path="$(canonical_directory "$requested_path")"
     if [[ ! -w "$project_path" ]]; then
@@ -282,20 +313,25 @@ do_link() {
     fi
 
     for target_name in "${PROJECT_TARGETS[@]}"; do
-        link_target "$project_path" "$target_name" "$store"
+        run_isolated link_target "$project_path" "$target_name" "$store"
+        [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
     done
+    [[ "$failed" -eq 0 ]] || fail "$failed target(s) in $project_path could not be offloaded"
 }
 
 do_caches() {
     local source
     local cache_name
+    local failed=0
 
     echo "🗃️  Offloading existing package and browser caches..."
     for spec in "${CACHE_SPECS[@]}"; do
         source="${spec%%|*}"
         cache_name="${spec##*|}"
-        link_directory "$source" "$STORE_ROOT/cache/$cache_name"
+        run_isolated link_directory "$source" "$STORE_ROOT/cache/$cache_name"
+        [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
     done
+    [[ "$failed" -eq 0 ]] || fail "$failed cache(s) could not be offloaded"
 }
 
 do_enforce() {
@@ -305,6 +341,7 @@ do_enforce() {
     local manifest
     local project_path
     local count=0
+    local failed=0
     local argument
     declare -A seen_projects=()
 
@@ -326,7 +363,8 @@ do_enforce() {
             continue
         fi
         seen_projects["$project_path"]=1
-        do_link "$project_path"
+        run_isolated do_link "$project_path"
+        [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
         count=$((count + 1))
     done < <(
         find "$search_path" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
@@ -341,7 +379,8 @@ do_enforce() {
     )
 
     if [[ "$include_caches" == true && "$search_path" == "$HOME" ]]; then
-        do_caches
+        run_isolated do_caches
+        [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
         # Enforcement already handled dependencies. Keep automatic boot/install
         # enforcement from unexpectedly pruning the machine-wide Docker daemon.
         do_prune "$HOME" --no-docker --no-deps
@@ -352,6 +391,7 @@ do_enforce() {
     else
         echo "✅ Enforcement complete; inspected $count project(s)."
     fi
+    [[ "$failed" -eq 0 ]] || fail "$failed project(s) or cache set(s) had errors; see the messages above"
 }
 
 do_install() {
@@ -681,7 +721,7 @@ prune_remove() {
     local kib
     kib="$(path_kib "$path")"
     if [[ "$DRY_RUN" == false ]]; then
-        rm -rf -- "$path"
+        remove_tree "$path"
     fi
     prune_record remove "$label" "$kib"
 }
@@ -707,6 +747,10 @@ prune_dependencies() {
         project_supports_target "$project_path" "$target_name" || continue
         if [[ ! -w "$project_path" ]]; then
             prune_warn "Skipping non-writable dependency: $(display_path "$target_path")"
+            continue
+        fi
+        if has_tracked_files "$project_path" "$target_name"; then
+            prune_warn "Skipping Git-tracked directory: $(display_path "$target_path")"
             continue
         fi
         kib="$(path_kib "$target_path")"

@@ -33,6 +33,8 @@ cd ~/cloudshell-env
 ./install.sh
 ```
 
+If a deployed dotfile or `~/.customize_environment` differs from the repository version, the installer first saves it as `<file>.bak.<timestamp>`.
+
 Optional language-tool bundles require explicit flags:
 
 ```bash
@@ -78,7 +80,7 @@ To prevent reproducible dependencies from consuming your persistent **5 GB `$HOM
 - `nodetmp clean`: Removes only `nodetmp`-managed links and temporary data for the current project.
 - `nodetmp prune [path]` (or `nmprune`): Offloads real dependency directories, removes unreferenced temporary dependency stores, prunes every superseded Codex package release, clears the NVM download cache, removes logs and ignored `dist` builds, and prunes Docker images unused by containers plus Docker build cache. Use `--dry-run` to preview local changes and Docker usage, or `--no-docker`, `--no-deps`, and `--no-binaries` to exclude a category.
 
-`nodetmp` refuses to replace or remove symlinks it does not manage, except known legacy dependency stores under `/tmp`, which enforcement safely migrates. Transfers are copied to a staging directory before the persistent original is removed. Pruning keeps active dependency stores, current Codex releases, installed NVM runtimes, Docker images referenced by containers, and `dist` directories not confirmed ignored by Git. Set `NODETMP_STORE_DIR` to override its temporary storage root.
+`nodetmp` refuses to replace or remove symlinks it does not manage, except known legacy dependency stores under `/tmp`, which enforcement safely migrates. It never moves a directory that contains Git-tracked files, and it treats `vendor` and `target` as dependencies only next to a `composer.json` or `Cargo.toml`. Transfers are copied to a staging directory before the persistent original is removed. Pruning keeps active dependency stores, current Codex releases, installed NVM runtimes, Docker images referenced by containers, and `dist` directories not confirmed ignored by Git. Set `NODETMP_STORE_DIR` to override its temporary storage root.
 
 The installer and boot customization run `nodetmp enforce` automatically. Existing real dependency directories are moved to `/tmp`; after a Cloud Shell VM reset, broken managed links are recreated with empty targets. Enforcement never downloads packages. Run the normal locked install command (`npm ci`, `composer install`, `uv sync`, and so on) when you first need a project in the new session. `nmfix` remains available when you explicitly want broken links restored and dependencies installed.
 
@@ -93,9 +95,11 @@ The cache setup is active in both login Bash and Zsh. It covers npm, pnpm, Yarn,
 Run the dependency-free regression suite before changing `nodetmp`:
 
 ```bash
-bash -n bin/nodetmp install.sh claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment tests/nodetmp_test.sh
+bash -n bin/nodetmp install.sh claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment tests/*.sh
 sh -n dotfiles/dependency-cache-env.sh
 zsh -n dotfiles/.zshrc dotfiles/.p10k.zsh
 ./tests/install_options_test.sh
 ./tests/nodetmp_test.sh
+./tests/install_deploy_test.sh
+./tests/worktrees_test.sh
 ```

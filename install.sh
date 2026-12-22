@@ -49,6 +49,19 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOME_DIR="$HOME"
 
+# Copy a config file, keeping a timestamped backup of a version that differs.
+deploy_file() {
+    local source="$1"
+    local destination="$2"
+    local backup
+    if [ -e "$destination" ] && ! cmp -s "$source" "$destination"; then
+        backup="$destination.bak.$(date +%Y%m%d%H%M%S)"
+        cp -p "$destination" "$backup"
+        echo "   -> Backed up existing $(basename "$destination") to $backup"
+    fi
+    cp "$source" "$destination"
+}
+
 # Suppress Cloud Shell apt-get notice
 mkdir -p "$HOME_DIR/.cloudshell" && touch "$HOME_DIR/.cloudshell/no-apt-get-warning"
 
@@ -60,7 +73,7 @@ fi
 # 1. System Package Setup via .customize_environment
 echo "📦 Setting up ~/.customize_environment for system packages..."
 if [ -f "$SCRIPT_DIR/dotfiles/.customize_environment" ]; then
-    cp "$SCRIPT_DIR/dotfiles/.customize_environment" "$HOME_DIR/.customize_environment"
+    deploy_file "$SCRIPT_DIR/dotfiles/.customize_environment" "$HOME_DIR/.customize_environment"
     chmod +x "$HOME_DIR/.customize_environment"
 fi
 
@@ -155,7 +168,7 @@ fi
 echo "📄 Deploying dotfiles to $HOME_DIR..."
 for df in .zshrc .p10k.zsh .hushlogin .tmux.conf; do
     if [ -f "$SCRIPT_DIR/dotfiles/$df" ]; then
-        cp "$SCRIPT_DIR/dotfiles/$df" "$HOME_DIR/$df"
+        deploy_file "$SCRIPT_DIR/dotfiles/$df" "$HOME_DIR/$df"
         echo "   -> Updated $df"
     fi
 done
@@ -184,7 +197,8 @@ mkdir -p "$HOME_DIR/.local/bin"
 if [ -f "$SCRIPT_DIR/bin/nodetmp" ]; then
     cp "$SCRIPT_DIR/bin/nodetmp" "$HOME_DIR/.local/bin/nodetmp"
     chmod +x "$HOME_DIR/.local/bin/nodetmp"
-    "$HOME_DIR/.local/bin/nodetmp" enforce "$HOME_DIR"
+    "$HOME_DIR/.local/bin/nodetmp" enforce "$HOME_DIR" || \
+        echo "⚠️ nodetmp could not offload everything; continuing setup."
 fi
 
 

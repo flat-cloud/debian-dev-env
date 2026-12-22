@@ -45,3 +45,33 @@ for user_home in /home/*; do
     runuser -u "$(stat -c %U "$user_home")" -- env HOME="$user_home" \
         "$user_home/.local/bin/nodetmp" fix --no-install >>/var/log/nodetmp-boot.log 2>&1 || true
 done
+
+# Re-install tailscale and its keyring if the ephemeral root was recycled.
+if ! command -v tailscale >/dev/null 2>&1; then
+    mkdir -p --mode=0755 /usr/share/keyrings
+    curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+    curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list
+    apt-get update -q && apt-get install -q -y tailscale tailscale-archive-keyring
+fi
+
+# Run tailscaled with its state in the Cloud Shell user's persistent home, and
+# let that user run the tailscale CLI without sudo.
+ts_user="$(id -nu 1000 2>/dev/null)"
+ts_home="$(getent passwd 1000 | cut -d: -f6)"
+if [ -n "$ts_home" ] && [ -x /usr/sbin/tailscaled ] && ! pgrep -x tailscaled >/dev/null 2>&1; then
+    mkdir -p "$ts_home/.tailscale" /var/run/tailscale
+    nohup /usr/sbin/tailscaled --state="$ts_home/.tailscale/tailscaled.state" \
+        --socket=/var/run/tailscale/tailscaled.sock </dev/null >/var/log/tailscaled.log 2>&1 &
+    for _ in $(seq 1 20); do
+        if [ -S /var/run/tailscale/tailscaled.sock ]; then
+            tailscale --socket=/var/run/tailscale/tailscaled.sock set --operator="$ts_user" >/dev/null 2>&1 || true
+            break
+        fi
+        sleep 0.2
+    done
+fi
+
+# Laravel test suites use in-memory SQLite.
+if command -v php >/dev/null 2>&1 && ! php -m 2>/dev/null | grep -qi pdo_sqlite; then
+    apt-get update -q && apt-get install -q -y php8.3-sqlite3
+fi

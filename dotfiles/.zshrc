@@ -68,6 +68,10 @@ alias ngconf="sudo nano /etc/nginx/sites-available/default"
 # Cloudflare Tunnel Alias
 alias cftunnel="cloudflared tunnel --url"
 
+# Additional Claude accounts (keep default ~/.claude account intact)
+claude1() { CLAUDE_CONFIG_DIR="$HOME/.claude1" claude "$@"; }
+claude2() { CLAUDE_CONFIG_DIR="$HOME/.claude2" claude "$@"; }
+
 # zsh-syntax-highlighting must be sourced after Powerlevel10k and every other
 # ZLE integration. Limit the inspected buffer to prevent large pastes from
 # monopolizing a resource-constrained Cloud Shell session.

@@ -18,3 +18,8 @@ id_ed25519*
 .codegraph/
 .zcompdump*
 dotfiles/.zcompdump*
+
+.projectmem/events.jsonl
+.projectmem/watch.pid
+.projectmem/watch.log
+.projectmem/structure.json

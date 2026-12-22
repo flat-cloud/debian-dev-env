@@ -101,6 +101,19 @@ shellsync --apply ~/work/app/ USER@shell-two:work/app/    # Copy
 
 It never deletes files or overwrites newer ones at the destination. It skips `.git`, `node_modules`, `.venv`, `.next`, and links that point outside the source, such as `nodetmp` links. Run `shellsync --help` for details. Never copy `~/.tailscale` between instances; it holds the machine's private identity.
 
+If a connection fails:
+
+- **It prints "Tailscale SSH requires an additional check".** Open the printed link and approve it while the command is still waiting. By default, Tailscale asks again after 12 hours. To stop the prompts, change `"action": "check"` to `"action": "accept"` in the SSH rule of your tailnet policy; every device that rule covers can then log in without a browser check.
+- **Tailscale SSH is off, or `/var/log/tailscaled.log` says "no var root for ssh keys".** `tailscaled` was started without `--statedir`. On the affected instance, deploy the current `~/.customize_environment` with `install.sh`, then restart the daemon through it. This drops active Tailscale connections and also reruns the package setup:
+
+  ```bash
+  sudo pkill -x tailscaled; while pgrep -x tailscaled >/dev/null; do sleep 0.2; done
+  sudo bash ~/.customize_environment
+  sudo tailscale set --ssh
+  ```
+
+  Do not start it with `sudo tailscaled >/var/log/tailscaled.log`: your own shell opens the log file, not root, so it fails with "Permission denied".
+
 ### Development checks
 
 Run the dependency-free regression suite before changing `nodetmp`:

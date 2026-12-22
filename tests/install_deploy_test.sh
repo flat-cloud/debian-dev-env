@@ -47,6 +47,8 @@ for name in .zshrc .customize_environment; do
 done
 [[ -x "$HOME/.local/bin/shellsync" ]] || fail "shellsync was not installed"
 [[ "$(cat "$HOME"/.zshrc.bak.*)" == "my zshrc" ]] || fail ".zshrc was not backed up"
+grep -q -- '--statedir="$ts_home/.tailscale"' "$HOME/.customize_environment" || \
+    fail "tailscaled starts without --statedir, which disables Tailscale SSH"
 [[ "$(cat "$HOME"/.customize_environment.bak.*)" == "my boot script" ]] || \
     fail ".customize_environment was not backed up"
 ! compgen -G "$HOME/.p10k.zsh.bak.*" >/dev/null || fail "identical file was backed up"

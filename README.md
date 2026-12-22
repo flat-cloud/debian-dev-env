@@ -97,7 +97,11 @@ The cache setup is active in both login Bash and Zsh. It covers npm, pnpm, Yarn,
 ```bash
 shellsync ~/work/app/ USER@shell-two:work/app/            # Preview
 shellsync --apply ~/work/app/ USER@shell-two:work/app/    # Copy
+shellsync --apply ~/work/ USER@shell-two:work/ --include=.git    # Copy with Git history
+shellsync --apply --claude-sessions USER@shell-two        # Copy Claude Code sessions
 ```
+
+`--claude-sessions` copies sessions and project memory from `~/.claude`, `~/.claude1` and `~/.claude2`, and renames the session folders for the other home directory so `/resume` finds them. It does not copy logins, but transcripts contain everything that was pasted or printed in a session. To check a finished copy, run the same command without `--apply`: it lists only what is missing or older at the destination.
 
 It never deletes files or overwrites newer ones at the destination. It skips `.git`, `node_modules`, `.venv`, `.next`, and links that point outside the source, such as `nodetmp` links. Run `shellsync --help` for details. Never copy `~/.tailscale` between instances; it holds the machine's private identity.
 

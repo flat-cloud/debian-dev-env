@@ -40,4 +40,31 @@ printf 'extra\n' >"$dst/extra"
 [[ -f "$dst/extra" ]] || fail "destination-only file was deleted"
 [[ -f "$dst/.git/HEAD" ]] || fail "--include=.git was ignored"
 
+# Session copy: a stub ssh runs the remote command in another home directory.
+local_home="$TEST_ROOT/home/one"
+remote_home="$TEST_ROOT/home/two.b"
+encode() { printf '%s' "${1//[^a-zA-Z0-9]/-}"; }
+mkdir -p "$TEST_ROOT/stubs" "$remote_home" "$local_home/.claude2/projects/-tmp-x" \
+    "$local_home/.claude/projects/$(encode "$local_home")-work-app" \
+    "$local_home/.claude/projects/$(encode "$local_home")2-other"
+printf 'login\n' >"$local_home/.claude/.credentials.json"
+for folder in "$local_home"/.claude*/projects/*/; do printf '{}\n' >"$folder/s.jsonl"; done
+cat >"$TEST_ROOT/stubs/ssh" <<'STUB'
+#!/usr/bin/env bash
+while [[ "$1" == -* ]]; do [[ "$1" == -l ]] && shift; shift; done
+shift
+export HOME="$REMOTE_HOME"
+cd "$HOME" && exec sh -c "$*"
+STUB
+chmod +x "$TEST_ROOT/stubs/ssh"
+sessions() { env HOME="$local_home" REMOTE_HOME="$remote_home" PATH="$TEST_ROOT/stubs:$PATH" "$SHELLSYNC" "$@"; }
+
+sessions --claude-sessions me@two | grep -q "Preview only" || fail "session preview is not the default"
+[[ ! -e "$remote_home/.claude" ]] || fail "session preview copied files"
+sessions --apply --claude-sessions me@two >/dev/null
+[[ -f "$remote_home/.claude/projects/$(encode "$remote_home")-work-app/s.jsonl" ]] || fail "session folder was not renamed"
+[[ -f "$remote_home/.claude/projects/$(encode "$local_home")2-other/s.jsonl" ]] || fail "another home was renamed"
+[[ -f "$remote_home/.claude2/projects/-tmp-x/s.jsonl" ]] || fail "session outside home was not copied"
+[[ ! -e "$remote_home/.claude/.credentials.json" ]] || fail "Claude login was copied"
+
 echo "PASS: shellsync tests"

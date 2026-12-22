@@ -6,6 +6,7 @@ set -euo pipefail
 show_help() {
     cat <<'HELP'
 Usage: shellsync [--apply] SOURCE DEST [rsync options]
+       shellsync [--apply] --claude-sessions user@host
 
 Previews the transfer; pass --apply to copy. One side may be user@host:path.
 As with rsync, a trailing slash on SOURCE copies its contents.
@@ -17,6 +18,11 @@ As with rsync, a trailing slash on SOURCE copies its contents.
 Never deletes files, and never overwrites a file that is newer at DEST.
 Skips .git, node_modules, .venv, .next, and links that point outside SOURCE,
 such as nodetmp links into /tmp. To include one: SOURCE DEST --include=.git
+
+--claude-sessions pushes Claude Code sessions and project memory from
+~/.claude, ~/.claude1 and ~/.claude2. It renames the session folders to match
+the other home directory so /resume finds them. Logins are not copied, but
+transcripts contain everything that was pasted or printed in a session.
 HELP
 }
 
@@ -25,7 +31,10 @@ case "${1:-}" in
     -h|--help) show_help; exit 0 ;;
     --apply) dry_run=(); shift ;;
 esac
-if [[ $# -lt 2 || "$1" == -* || "$2" == -* ]]; then
+sessions_host=""
+if [[ "${1:-}" == --claude-sessions && $# -eq 2 && "$2" != -* && "$2" != *:* ]]; then
+    sessions_host="$2"
+elif [[ $# -lt 2 || "$1" == -* || "$2" == -* ]]; then
     show_help >&2
     exit 2
 fi
@@ -34,11 +43,34 @@ command -v rsync >/dev/null 2>&1 || {
     exit 1
 }
 
-source_path="$1"
-destination="$2"
-shift 2
-# Caller options come first because rsync uses the first matching filter.
-rsync -azi --update --partial --mkpath --safe-links --protect-args "${dry_run[@]}" "$@" \
-    --exclude=.git --exclude=node_modules --exclude=.venv --exclude=.next \
-    -- "$source_path" "$destination"
+copy() {
+    local source_path="$1" destination="$2"
+    shift 2
+    # Caller options come first because rsync uses the first matching filter.
+    rsync -azi --update --partial --mkpath --safe-links --protect-args "${dry_run[@]}" "$@" \
+        --exclude=.git --exclude=node_modules --exclude=.venv --exclude=.next \
+        -- "$source_path" "$destination"
+}
+
+if [[ -n "$sessions_host" ]]; then
+    # Claude Code names session folders after the project path, with every
+    # character other than letters and digits replaced by a dash.
+    remote_home="$(ssh -n "$sessions_host" 'printf %s "$HOME"')"
+    [[ "$remote_home" == /* ]] || { echo "shellsync: cannot read the home directory on $sessions_host" >&2; exit 1; }
+    local_prefix="${HOME//[^a-zA-Z0-9]/-}"
+    remote_prefix="${remote_home//[^a-zA-Z0-9]/-}"
+    for folder in "$HOME"/.claude{,1,2}/projects/*/; do
+        [[ -d "$folder" ]] || continue
+        relative="${folder#"$HOME"/}"
+        name="$(basename -- "$folder")"
+        case "$name" in
+            "$local_prefix"|"$local_prefix"-*) name="$remote_prefix${name#"$local_prefix"}" ;;
+        esac
+        target="${relative%%/*}/projects/$name/"
+        echo "$relative -> $target"
+        copy "$folder" "$sessions_host:$target"
+    done
+else
+    copy "$@"
+fi
 [[ "${#dry_run[@]}" -eq 0 ]] || echo "Preview only; nothing copied. Add --apply to copy."

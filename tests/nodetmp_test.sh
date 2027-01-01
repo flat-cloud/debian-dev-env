@@ -498,4 +498,110 @@ assert_symlink "$mixed/good-a/node_modules"
 assert_symlink "$mixed/good-b/node_modules"
 assert_symlink "$HOME/.cache/uv"
 
+# The sections below use a fresh home without the broken projects above.
+export HOME="$TEST_ROOT/home2" NODETMP_STORE_DIR="$TEST_ROOT/store2"
+mkdir -p -- "$HOME"
+new_project() {
+    mkdir -p -- "$HOME/$1/node_modules"
+    printf '{}\n' >"$HOME/$1/package.json"
+    printf 'dependency\n' >"$HOME/$1/node_modules/example"
+}
+
+# npm replaces a linked node_modules with a real directory. Install must leave
+# the packages in the store and the link in place, and pass on npm's options
+# and exit status, with and without mount namespaces.
+cat >"$TEST_ROOT/bin/npm" <<'EOF'
+#!/usr/bin/env bash
+[[ ! -L node_modules ]] || rm node_modules
+mkdir -p node_modules
+printf '%s\n' "$*" >node_modules/installed
+[[ "$*" != *--fail* ]] || exit 7
+EOF
+new_project npm-project
+for mode in namespace fallback; do
+    if [[ "$mode" == fallback ]]; then
+        printf '#!/bin/sh\nexit 1\n' >"$TEST_ROOT/bin/unshare"
+        chmod +x "$TEST_ROOT/bin/unshare"
+    fi
+    (cd -- "$HOME/npm-project" && "$NODETMP" install "--mode=$mode" >/dev/null 2>&1)
+    assert_symlink "$HOME/npm-project/node_modules"
+    assert_equals "install --mode=$mode" "$(<"$HOME/npm-project/node_modules/installed")"
+    status=0
+    (cd -- "$HOME/npm-project" && "$NODETMP" install --fail >/dev/null 2>&1) || status=$?
+    assert_equals 7 "$status"
+    assert_symlink "$HOME/npm-project/node_modules"
+done
+rm -f -- "$TEST_ROOT/bin/unshare"
+
+# References from a dependency to its project still resolve: npm workspaces use
+# ../packages/x and Composer uses ../app.
+new_project workspaces
+mkdir -p -- "$HOME/workspaces/packages/a"
+printf 'source\n' >"$HOME/workspaces/packages/a/index.js"
+ln -s ../packages/a "$HOME/workspaces/node_modules/a"
+"$NODETMP" link "$HOME/workspaces" --dry-run >/dev/null
+assert_not_symlink "$HOME/workspaces/node_modules"
+"$NODETMP" link "$HOME/workspaces" >/dev/null
+assert_file "$HOME/workspaces/node_modules/a/index.js"
+
+# A renamed project keeps its dependencies. A copied project starts empty and
+# leaves the original alone.
+new_project before
+"$NODETMP" link "$HOME/before" >/dev/null
+mv -- "$HOME/before" "$HOME/after"
+"$NODETMP" enforce --no-caches >/dev/null
+assert_file "$HOME/after/node_modules/example"
+cp -a -- "$HOME/after" "$HOME/copy"
+"$NODETMP" enforce --no-caches >/dev/null
+assert_file "$HOME/after/node_modules/example"
+assert_directory "$HOME/copy/node_modules"
+[[ ! -e "$HOME/copy/node_modules/example" ]] || fail "a copied project shares the original's dependencies"
+
+# clean acts on the named project, and --help never runs a command.
+(cd -- "$HOME/after" && "$NODETMP" clean --help >/dev/null && "$NODETMP" clean "$HOME/copy" >/dev/null)
+assert_file "$HOME/after/node_modules/example"
+[[ ! -L "$HOME/copy/node_modules" ]] || fail "clean ignored its path"
+if "$NODETMP" clean --typo >/dev/null 2>&1; then fail "clean accepted an unknown option"; fi
+assert_contains "Status for $HOME/after" "$("$NODETMP" status "$HOME/after")"
+
+# fix uses the package manager of the lockfile and reports a failed virtualenv.
+for name in npm yarn; do
+    printf '#!/bin/sh\necho %s >>"$TEST_ROOT/managers"\n' "$name" >"$TEST_ROOT/bin/$name"
+    chmod +x "$TEST_ROOT/bin/$name"
+done
+new_project yarn-project
+touch -- "$HOME/yarn-project/yarn.lock"
+"$NODETMP" link "$HOME/yarn-project" >/dev/null
+rm -rf -- "$NODETMP_STORE_DIR"
+"$NODETMP" fix "$HOME/yarn-project" >/dev/null
+assert_equals yarn "$(<"$TEST_ROOT/managers")"
+mkdir -p -- "$HOME/python/.venv"
+touch -- "$HOME/python/pyproject.toml"
+"$NODETMP" link "$HOME/python" >/dev/null
+rm -rf -- "$NODETMP_STORE_DIR"
+printf '#!/bin/sh\nexit 1\n' >"$TEST_ROOT/bin/python3"
+chmod +x "$TEST_ROOT/bin/python3"
+if "$NODETMP" fix "$HOME/python" >/dev/null 2>&1; then fail "fix hid a failed virtualenv"; fi
+rm -f -- "$TEST_ROOT/bin/python3"
+
+# Oh My Zsh names its completion dump after the short host name.
+printf '#!/bin/sh\necho box.example.com\n' >"$TEST_ROOT/bin/hostname"
+chmod +x "$TEST_ROOT/bin/hostname"
+touch -- "$HOME/.zcompdump-box-5.9"
+"$NODETMP" prune --no-docker --no-deps >/dev/null
+assert_file "$HOME/.zcompdump-box-5.9"
+
+# A shell with its own TMPDIR still recognizes the links that boot created.
+mkdir -p -- "$HOME/boot-link"
+printf '{}\n' >"$HOME/boot-link/package.json"
+ln -s -- "/tmp/dev_tmp_store/$UID/nodetmp-test-missing/node_modules" "$HOME/boot-link/node_modules"
+TMPDIR="$TEST_ROOT" "$NODETMP" link "$HOME/boot-link" --dry-run >/dev/null || \
+    fail "TMPDIR changed which links are managed"
+
+# A store that someone else could control is refused.
+ln -s -- "$TEST_ROOT/store2" "$TEST_ROOT/linked-store"
+if NODETMP_STORE_DIR="$TEST_ROOT/linked-store" "$NODETMP" link "$HOME/after" >/dev/null 2>&1; then
+    fail "a symlinked store was accepted"
+fi
+
 echo "PASS: nodetmp regression tests"

@@ -546,6 +546,12 @@ link_target() {
         echo "⚠️  Skipping $project_path/$target_name: it contains Git-tracked files" >&2
         return 0
     fi
+    # A committed link must stay a link, or Git reports it as deleted.
+    local STORAGE_BACKEND="$STORAGE_BACKEND"
+    if [[ -L "$project_path/$target_name" ]] && \
+        git -C "$project_path" ls-files --error-unmatch -- "$target_name" >/dev/null 2>&1; then
+        STORAGE_BACKEND=symlink
+    fi
     link_directory "$project_path/$target_name" "$store/$target_name" || return
     # A mounted directory keeps its original path, so ".." already works there.
     [[ "$DRY_RUN" == true || "$STORAGE_BACKEND" == bind ]] || mirror_project "$project_path" "$store"
@@ -990,7 +996,7 @@ do_scan() {
         elif [[ " ${OUTPUT_NAMES[*]} " == *" $(basename -- "$target_path") "* ]] && \
             ! project_supports_target "$(dirname -- "$target_path")" "$(basename -- "$target_path")"; then
             continue # Source or release files, not disposable output.
-        elif is_unmounted_target "$target_path"; then
+        elif is_unmounted_target "$target_path" && has_project_manifest "$(dirname -- "$target_path")"; then
             echo " [BROKEN]  $target_path (not mounted)"
         else
             size="$(du -sh -- "$target_path" 2>/dev/null | cut -f1)"

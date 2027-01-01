@@ -35,12 +35,22 @@ Run each step as a dry run first. Show the user what will go. Then apply.
    the target of `~/.local/bin/claude`), offloads real dependency dirs and
    caches that tools recreated in home, removes Python caches (`__pycache__`,
    `.pytest_cache`, `.mypy_cache`, `.ruff_cache`) and git-ignored `dist`,
-   `build`, `coverage`, `.turbo`, `.parcel-cache`. A running session keeps its
-   old binary's space until the session exits. The prune does not handle these:
+   `build`, `coverage`, `.turbo`, `.parcel-cache` and PHPStan caches. It also
+   offloads the `.venv` of Gemini plugins. Claude Code versions that are running
+   or still downloading are kept. At 80% disk use or more, the prune ends with
+   the largest folders it left alone: start there if little was reclaimed.
+   The prune does not handle these:
+   - Claude Code transcripts (`~/.claude*/projects`) are often the largest item.
+     Only `nodetmp prune --transcripts` deletes them (10 MB or more per session,
+     subagents included; running and recent sessions are kept). It cannot be
+     undone. Ask first, show `nodetmp prune --dry-run --transcripts`, and write
+     what is unfinished to a `handover-note.md` in each project's memory folder
+     before you delete. Leave passwords and tokens out of the notes.
    - Ask before you delete these:
      - `~/.cache/huggingface`: models that the headroom proxy loads.
      - `~/.local/share/tokless`: the proxy runtime.
-     - Tool binaries in `~/.local/bin`.
+     - Tool binaries in `~/.local/bin` and `~/.gemini/bin`.
+     - `.codegraph` indexes: they can be rebuilt, but not automatically.
 4. **Declutter worktrees.**
    `~/.claude/skills/cloudshell/scripts/worktrees.sh [repo...]` (dry run)
    `~/.claude/skills/cloudshell/scripts/worktrees.sh --apply [repo...]`

@@ -27,6 +27,14 @@ readonly -a CACHE_SPECS=(
     "$HOME/gopath/pkg|gopath-pkg"
 )
 
+# Hidden directories whose immediate children are tool plugins with their own
+# virtualenv. The general scans skip hidden directories, because most bundled
+# dependencies there cannot be reinstalled; these launchers rebuild theirs.
+readonly -a TOOL_VENV_ROOTS=(
+    "$HOME/.gemini/config/plugins"
+    "$HOME/.gemini/extensions"
+)
+
 show_help() {
     cat <<'EOF'
 Usage: nodetmp [command] [options]
@@ -62,10 +70,19 @@ Options for prune:
   --no-docker       Do not prune unused Docker images and build cache
   --no-deps         Do not offload dependencies or remove orphaned temp stores
   --no-binaries     Do not prune superseded Codex/Claude Code releases or NVM cache
+  --transcripts     Also delete large Claude Code session transcripts, including
+                    their subagents. This cannot be undone, and those sessions
+                    can no longer be resumed: write handover notes first. Running
+                    sessions, sessions used in the last day, and memory are kept.
+
+  When the disk is nearly full, prune ends with the largest folders it left alone.
 
 Environment:
   NODETMP_STORE_DIR Override the temp storage root (default: /tmp/dev_tmp_store/$UID)
   NODETMP_SCAN_DEPTH Maximum recursive scan depth (default: 8)
+  NODETMP_TRANSCRIPT_MIN_MB Smallest session --transcripts deletes (default: 10)
+  NODETMP_REPORT_PERCENT Disk use at which prune lists what is left (default: 80)
+  NODETMP_REPORT_MIN_MB Smallest folder in that list (default: 50)
 
 Aliases:
   npmi      -> nodetmp install
@@ -286,8 +303,34 @@ do_link() {
     done
 }
 
+# Print every tool plugin that declares a Python environment, NUL separated.
+tool_venv_projects() {
+    local root
+    local project_path
+    for root in "${TOOL_VENV_ROOTS[@]}"; do
+        for project_path in "$root"/*/; do
+            project_path="${project_path%/}"
+            project_supports_target "$project_path" .venv || continue
+            printf '%s\0' "$project_path"
+        done
+    done
+}
+
+# Move one plugin's real .venv to temp storage. Only .venv is touched.
+offload_tool_venv() {
+    local project_path="$1"
+    local store
+
+    store="$(get_project_tmp_store "$(canonical_directory "$project_path")")"
+    if [[ "$DRY_RUN" == false ]]; then
+        ensure_project_store "$store" "$project_path"
+    fi
+    link_target "$project_path" .venv "$store"
+}
+
 do_caches() {
     local source
+    local project_path
     local cache_name
 
     echo "🗃️  Offloading existing package and browser caches..."
@@ -296,6 +339,10 @@ do_caches() {
         cache_name="${spec##*|}"
         link_directory "$source" "$STORE_ROOT/cache/$cache_name"
     done
+    while IFS= read -r -d '' project_path; do
+        [[ -d "$project_path/.venv" && ! -L "$project_path/.venv" ]] || continue
+        offload_tool_venv "$project_path"
+    done < <(tool_venv_projects)
 }
 
 do_enforce() {
@@ -344,7 +391,7 @@ do_enforce() {
         do_caches
         # Enforcement already handled dependencies. Keep automatic boot/install
         # enforcement from unexpectedly pruning the machine-wide Docker daemon.
-        do_prune "$HOME" --no-docker --no-deps
+        do_prune "$HOME" --no-docker --no-deps --no-report
     fi
 
     if [[ "$DRY_RUN" == true ]]; then
@@ -456,6 +503,21 @@ restore_managed_link() {
     fi
 }
 
+# Recreate a plugin's wiped .venv as an empty but valid virtualenv. A dangling
+# link makes `uv venv` fail, and an empty directory makes launchers believe the
+# environment is ready; with this one they install their packages by themselves.
+restore_tool_venv() {
+    local link_path="$1/.venv"
+    local target
+
+    target="$(readlink -- "$link_path")"
+    mkdir -p -- "$target"
+    chmod 700 -- "$STORE_ROOT" 2>/dev/null || true
+    printf '%s\n' "$1" >"$(dirname -- "$target")/.nodetmp-project"
+    python3 -m venv --without-pip "$target" || return 1
+    echo "🔧 Restored plugin environment: $link_path -> $target"
+}
+
 do_fix() {
     local requested_path="$HOME"
     local search_path
@@ -506,6 +568,15 @@ do_fix() {
             echo "🔧 Restored cache: $link_path -> $target"
             count=$((count + 1))
         done
+        while IFS= read -r -d '' link_path; do
+            [[ -L "$link_path/.venv" && ! -x "$link_path/.venv/bin/python3" ]] || continue
+            is_managed_target "$(readlink -- "$link_path/.venv")" || continue
+            if restore_tool_venv "$link_path"; then
+                count=$((count + 1))
+            else
+                failed=$((failed + 1))
+            fi
+        done < <(tool_venv_projects)
     fi
 
     echo "✅ Restored $count target(s); skipped $skipped unmanaged link(s)."
@@ -732,6 +803,13 @@ prune_dependencies() {
             link_directory "$target_path" "$STORE_ROOT/cache/${spec##*|}" >/dev/null
             prune_record offload "$(display_path "$target_path")" "$kib"
         done
+        while IFS= read -r -d '' project_path; do
+            target_path="$project_path/.venv"
+            [[ -d "$target_path" && ! -L "$target_path" ]] || continue
+            kib="$(path_kib "$target_path")"
+            offload_tool_venv "$project_path" >/dev/null
+            prune_record offload "$(display_path "$target_path")" "$kib"
+        done < <(tool_venv_projects)
     fi
 
     # Mark stores referenced by managed project links.
@@ -802,6 +880,20 @@ prune_dependencies() {
     fi
 }
 
+# A release that a process is running, or that an updater is still writing.
+# Removing the first frees nothing until the process exits and can break it;
+# removing the second makes every update fail.
+release_is_busy() {
+    local release="$1"
+    local current="$2"
+    local newest
+
+    [[ -z "$(find /proc/[0-9]*/exe -maxdepth 0 -lname "$release" -print -quit 2>/dev/null)" ]] || return 0
+    newest="$(printf '%s\n' "$(basename -- "$release")" "$(basename -- "$current")" | sort -V | tail -n 1)"
+    [[ "$newest" == "$(basename -- "$release")" && \
+        -n "$(find "$release" -maxdepth 0 -mmin -60 -print 2>/dev/null)" ]]
+}
+
 prune_versioned_binaries() {
     local search_root="$1"
     local packages_root="$search_root/.codex/packages"
@@ -839,10 +931,16 @@ prune_versioned_binaries() {
         else
             while IFS= read -r -d '' release; do
                 [[ "$release" == "$current_target" ]] && continue
+                release_is_busy "$release" "$current_target" && continue
                 prune_remove "$release" "claude $(basename -- "$release")"
             done < <(find "$claude_versions" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
         fi
     fi
+
+    # Downloads that an interrupted update, such as one on a full disk, left.
+    while IFS= read -r -d '' release; do
+        prune_remove "$release"
+    done < <(find "$search_root/.cache/claude/staging" -mindepth 1 -maxdepth 1 -mmin +60 -print0 2>/dev/null)
 
     # NVM keeps downloaded archives after installation. Installed Node versions
     # remain untouched; only the reproducible download cache is removed.
@@ -885,6 +983,56 @@ prune_docker() {
         reclaimed="$(sed -n -E 's/^Total( reclaimed space)?:[[:space:]]*//p' <<<"$output" | tail -n 1)"
         prune_record docker "unused ${kind}s" 0 "${reclaimed:-0B}"
     done
+}
+
+# Session ids that a running Claude Code process has open.
+live_claude_sessions() {
+    local record
+    local pid
+    for record in "$1"/.claude*/sessions/*.json; do
+        pid="$(basename -- "$record" .json)"
+        [[ "$pid" =~ ^[0-9]+$ && -d "/proc/$pid" ]] || continue
+        sed -n -E 's/.*"sessionId"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$record"
+    done
+}
+
+# Large Claude Code sessions: the transcript and those of its subagents. Opt-in,
+# because nothing can rebuild them. Tool output, scripts, and memory are kept.
+prune_transcripts() {
+    local min_kib=$((${NODETMP_TRANSCRIPT_MIN_MB:-10} * 1024))
+    local live_sessions
+    local session
+    local session_id
+    local kib
+    local -a files=()
+
+    live_sessions="$(live_claude_sessions "$1")"
+    while IFS= read -r session; do
+        session_id="$(basename -- "$session")"
+        files=()
+        mapfile -d '' -t files < <(
+            find "$session.jsonl" "$session" -type f -name '*.jsonl' -print0 2>/dev/null
+        )
+        ((${#files[@]} > 0)) || continue
+        kib="$(printf '%s\0' "${files[@]}" | du -ck --files0-from=- 2>/dev/null | awk 'END { print $1 }' || true)"
+        ((${kib:-0} >= min_kib)) || continue
+        if grep -Fxq -- "$session_id" <<<"$live_sessions"; then
+            prune_warn "Kept a running session: $session_id ($(human_size "$kib"))"
+            continue
+        fi
+        if [[ -n "$(find "${files[@]}" -maxdepth 0 -mmin -1440 -print -quit 2>/dev/null)" ]]; then
+            prune_warn "Kept a session used in the last day: $session_id ($(human_size "$kib"))"
+            continue
+        fi
+        if [[ "$DRY_RUN" == false ]]; then
+            rm -f -- "${files[@]}"
+        fi
+        prune_record delete "$(basename -- "$(dirname -- "$session")")/${session_id%%-*} (${#files[@]} files)" "$kib"
+    done < <(
+        find "$1"/.claude*/projects -mindepth 2 -maxdepth 2 \
+            \( -type f -name '*.jsonl' -o -type d ! -name memory \) -print 2>/dev/null |
+            sed 's/\.jsonl$//' | sort -u
+    )
 }
 
 # CodeOSS / VS Code IDE logs are regenerated each session.
@@ -971,7 +1119,7 @@ prune_build_outputs() {
     done < <(
         find "$1" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
             \( -type d \( -name dist -o -name build -o -name coverage -o -name .turbo -o \
-                -name .parcel-cache \) -print0 -prune \) -o \
+                -name .parcel-cache -o -path '*/framework/cache/phpstan' \) -print0 -prune \) -o \
             \( -type d \( -name '.*' ! -name .worktrees -o -name node_modules -o -name vendor -o \
                 -name .venv -o -name target -o -name gopath \) -prune \) 2>/dev/null
     )
@@ -979,6 +1127,63 @@ prune_build_outputs() {
 
 home_free_kib() {
     df -Pk -- "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'
+}
+
+home_used_percent() {
+    df -Pk -- "$1" 2>/dev/null | awk 'NR == 2 { sub(/%/, "", $5); print $5 }'
+}
+
+leftover_hint() {
+    case "$1" in
+        */.claude*/projects) printf 'Claude transcripts: nodetmp prune --transcripts' ;;
+        */.codegraph) printf 'code index; can be rebuilt' ;;
+        */.git) printf 'git history' ;;
+        */.local/share/claude/versions) printf 'current Claude Code, and any older one still running' ;;
+        */.local/share/postgres/*|*/.local/share/postgres) printf 'database; keep' ;;
+        */bin) printf 'installed programs' ;;
+        *) ;;
+    esac
+}
+
+# On a nearly full disk, say where the space is instead of only reporting that
+# there was little to prune. Every folder is listed without the large folders
+# inside it, so the sizes do not overlap.
+report_leftovers() {
+    local search_root="$1"
+    local used
+    local kib
+    local path
+    local hint
+    local heading_shown=false
+
+    used="$(home_used_percent "$search_root")"
+    ((${used:-0} >= ${NODETMP_REPORT_PERCENT:-80})) || return 0
+    while IFS=$'\t' read -r kib path; do
+        if [[ "$heading_shown" == false ]]; then
+            heading_shown=true
+            echo "▸ Disk is ${used}% full. Largest folders prune leaves alone:"
+        fi
+        hint="$(leftover_hint "$path")"
+        printf '  %8s  %s%s\n' "$(human_size "$kib")" "$(display_path "$path")" "${hint:+  ($hint)}"
+    done < <(
+        du -xk --max-depth=5 -- "$search_root" 2>/dev/null |
+            awk -F '\t' -v root="$search_root" -v min="$((${NODETMP_REPORT_MIN_MB:-50} * 1024))" '
+                $1 < min || $2 == root { next }
+                $2 ~ /\/(\.git|\.venv|\.codegraph|node_modules|vendor)\// { next }
+                $2 ~ /\/\.claude[^\/]*\/projects\// { next }
+                {
+                    size[$2] = $1
+                    parent = $2
+                    sub(/\/[^\/]*$/, "", parent)
+                    inside[parent] += $1
+                }
+                END {
+                    for (path in size) {
+                        own = size[path] - inside[path]
+                        if (own >= min) print own "\t" path
+                    }
+                }' | sort -rn | head -n 10
+    )
 }
 
 # Prune items that grow unboundedly on persistent $HOME storage but are safe to
@@ -990,6 +1195,8 @@ do_prune() {
     local include_docker=true
     local include_dependencies=true
     local include_binaries=true
+    local include_transcripts=false
+    local include_report=true
     local argument
     local step
     local total_items=0
@@ -1004,6 +1211,8 @@ do_prune() {
             --no-docker) include_docker=false ;;
             --no-deps) include_dependencies=false ;;
             --no-binaries) include_binaries=false ;;
+            --transcripts) include_transcripts=true ;;
+            --no-report) include_report=false ;;
             -*) fail "unknown prune option: $argument"; return 1 ;;
             *) search_root="$argument" ;;
         esac
@@ -1028,6 +1237,9 @@ do_prune() {
         "prune_python_caches|Python caches"
         "prune_build_outputs|Ignored build output"
     )
+    if [[ "$include_transcripts" == true ]]; then
+        steps+=("prune_transcripts|Large Claude Code transcripts")
+    fi
 
     if [[ -t 1 && -t 2 ]]; then
         PROGRESS_TTY=true
@@ -1062,6 +1274,9 @@ do_prune() {
         free_after="$(home_free_kib "$search_root")"
         echo "✅ Pruned $total_items item(s), $(human_size "$total_kib")." \
             "Free space: $(human_size "${free_before:-0}") → $(human_size "${free_after:-0}")."
+    fi
+    if [[ "$include_report" == true ]]; then
+        report_leftovers "$search_root"
     fi
 }
 

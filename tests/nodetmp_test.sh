@@ -338,4 +338,109 @@ assert_directory "$fix_project/node_modules"
 assert_directory "$HOME/.cache/pip"
 [[ ! -e "$TEST_ROOT/npm-calls" ]] || fail "fix --no-install ran npm"
 
+# Prune: a Claude Code version that is running, or that an updater has just
+# written, stays; so does nothing else. Stale update downloads go.
+cp -- "$(command -v sleep)" "$claude_versions/2.0.5"
+"$claude_versions/2.0.5" 60 &
+running_version=$!
+printf 'downloading\n' >"$claude_versions/2.2.0"
+printf 'failed\n' >"$claude_versions/2.3.0"
+touch -d '2 hours ago' "$claude_versions/2.3.0"
+staging="$HOME/.cache/claude/staging"
+mkdir -p -- "$staging/old" "$staging/current"
+touch -d '2 hours ago' "$staging/old"
+"$NODETMP" prune "$HOME" --no-docker --no-deps >/dev/null
+assert_file "$claude_versions/2.0.5"
+assert_file "$claude_versions/2.1.0"
+assert_file "$claude_versions/2.2.0"
+[[ ! -e "$claude_versions/2.3.0" ]] || fail "a failed update should have been removed"
+[[ ! -e "$staging/old" ]] || fail "a stale update download should have been removed"
+assert_directory "$staging/current"
+kill "$running_version"
+wait "$running_version" 2>/dev/null || true
+"$NODETMP" prune "$HOME" --no-docker --no-deps >/dev/null
+[[ ! -e "$claude_versions/2.0.5" ]] || fail "a version that stopped running should have been removed"
+
+# Prune: a hidden plugin's virtualenv is offloaded; other hidden dependencies,
+# which nothing would reinstall, are not.
+plugin="$HOME/.gemini/config/plugins/example"
+mkdir -p -- "$plugin/.venv/bin" "$plugin/node_modules" "$HOME/.editor/extension/node_modules"
+printf '[project]\nname = "example"\n' >"$plugin/pyproject.toml"
+printf '{}\n' | tee "$plugin/package.json" >"$HOME/.editor/extension/package.json"
+printf 'installed\n' >"$plugin/.venv/marker"
+"$NODETMP" prune "$HOME" --dry-run --no-docker --no-binaries >/dev/null
+assert_not_symlink "$plugin/.venv"
+"$NODETMP" prune "$HOME" --no-docker --no-binaries >/dev/null
+assert_symlink "$plugin/.venv"
+assert_file "$plugin/.venv/marker"
+assert_not_symlink "$plugin/node_modules"
+assert_not_symlink "$HOME/.editor/extension/node_modules"
+# A second prune must not mistake the plugin's store for an orphan.
+"$NODETMP" prune "$HOME" --no-docker --no-binaries >/dev/null
+assert_file "$plugin/.venv/marker"
+
+# Fix: after /tmp is wiped, the plugin gets a working virtualenv, not an empty
+# directory that its launcher would take for a finished one.
+rm -rf -- "$NODETMP_STORE_DIR"
+"$NODETMP" fix --no-install >/dev/null
+assert_symlink "$plugin/.venv"
+"$plugin/.venv/bin/python3" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' ||
+    fail "restored plugin environment is not a virtualenv"
+
+# Prune: an ignored PHPStan cache goes; the framework cache beside it stays.
+framework_cache="$build_repo/storage/framework/cache"
+mkdir -p -- "$framework_cache/phpstan" "$framework_cache/data"
+printf '*\n!.gitignore\n' >"$framework_cache/.gitignore"
+printf 'x\n' | tee "$framework_cache/phpstan/result" >"$framework_cache/data/entry"
+"$NODETMP" prune "$HOME" --no-docker --no-deps --no-binaries >/dev/null
+[[ ! -e "$framework_cache/phpstan" ]] || fail "ignored PHPStan cache should have been removed"
+assert_file "$framework_cache/data/entry"
+
+# Prune --transcripts: opt-in, and only large sessions that nobody is using.
+claude_project="$HOME/.claude/projects/-home-example"
+new_session() {
+    mkdir -p -- "$claude_project/$1/subagents" "$claude_project/$1/tool-results"
+    head -c "$2" /dev/zero >"$claude_project/$1.jsonl"
+    head -c "$2" /dev/zero >"$claude_project/$1/subagents/agent-1.jsonl"
+    printf 'output\n' >"$claude_project/$1/tool-results/1.txt"
+    touch -d "$3" "$claude_project/$1.jsonl" "$claude_project/$1/subagents/agent-1.jsonl"
+}
+# Each half is below the limit: the session counts as a whole.
+new_session large-old 700K '3 days ago'
+new_session small-old 10K '3 days ago'
+new_session large-recent 700K '2 hours ago'
+new_session large-running 700K '3 days ago'
+mkdir -p -- "$claude_project/memory" "$HOME/.claude/sessions"
+head -c 2M /dev/zero >"$claude_project/memory/notes.jsonl"
+touch -d '3 days ago' "$claude_project/memory/notes.jsonl"
+printf '{"pid":%s,"sessionId":"large-running","cwd":"/"}\n' "$$" >"$HOME/.claude/sessions/$$.json"
+export NODETMP_TRANSCRIPT_MIN_MB=1
+"$NODETMP" prune "$HOME" --no-docker --no-deps --no-binaries >/dev/null
+"$NODETMP" enforce "$HOME" >/dev/null
+"$NODETMP" prune "$HOME" --dry-run --transcripts --no-docker --no-deps --no-binaries >/dev/null
+assert_file "$claude_project/large-old.jsonl"
+transcript_output="$("$NODETMP" prune "$HOME" --transcripts --no-docker --no-deps --no-binaries)"
+[[ ! -e "$claude_project/large-old.jsonl" ]] || fail "a large old transcript should have been deleted"
+[[ ! -e "$claude_project/large-old/subagents/agent-1.jsonl" ]] || fail "its subagent transcript should have been deleted"
+assert_file "$claude_project/large-old/tool-results/1.txt"
+assert_file "$claude_project/small-old.jsonl"
+assert_file "$claude_project/large-recent.jsonl"
+assert_file "$claude_project/large-running.jsonl"
+assert_file "$claude_project/large-running/subagents/agent-1.jsonl"
+assert_file "$claude_project/memory/notes.jsonl"
+assert_contains "(2 files)" "$transcript_output"
+assert_contains "Kept a running session: large-running" "$transcript_output"
+assert_contains "Kept a session used in the last day: large-recent" "$transcript_output"
+unset NODETMP_TRANSCRIPT_MIN_MB
+
+# Prune: a nearly full disk gets a list of what is left, without overlaps.
+mkdir -p -- "$HOME/bulk/inner"
+head -c 3M /dev/urandom >"$HOME/bulk/inner/data"
+report="$(NODETMP_REPORT_PERCENT=0 NODETMP_REPORT_MIN_MB=2 "$NODETMP" prune "$HOME" --dry-run --no-docker)"
+assert_contains "~/bulk/inner" "$report"
+assert_contains "~/.claude/projects  (Claude transcripts: nodetmp prune --transcripts)" "$report"
+[[ "$report" != *"~/bulk"$'\n'* ]] || fail "the report counted a folder twice"
+report="$(NODETMP_REPORT_PERCENT=101 NODETMP_REPORT_MIN_MB=2 "$NODETMP" prune "$HOME" --dry-run --no-docker)"
+[[ "$report" != *"prune leaves alone"* ]] || fail "the report appeared on a disk with room"
+
 echo "PASS: nodetmp regression tests"

@@ -6,7 +6,7 @@ This repository locks in and automates the restoration of a personalized Linux/C
 - **Shell**: Zsh + Oh My Zsh
 - **Theme**: Powerlevel10k (Lean / Pure style with instant prompt)
 - **Plugins**: `git`, `zsh-autosuggestions`, `zsh-syntax-highlighting`
-- **CLI Tools**: `jq`, `htop`, `fzf`, `ripgrep`, `tree`, `tmux`, `gh` (GitHub CLI)
+- **CLI Tools**: `jq`, `htop`, `fzf`, `ripgrep`, `tree`, `tmux`, `rsync`, `gh` (GitHub CLI)
 - **Database**: `postgresql` (PostgreSQL 16 service & `psql` client)
 - **Web Server**: `nginx` (Reverse proxy & web server)
 - **AI Agent Optimization** (optional, `-n`): `tokless` (Unified token-saving suite for Antigravity `agy`: `rtk`, `caveman`, `codegraph`, `context-mode`)
@@ -32,6 +32,8 @@ git clone https://github.com/flat-cloud/debian-dev-env.git -b cloudshell-config 
 cd ~/cloudshell-env
 ./install.sh
 ```
+
+If a deployed dotfile or `~/.customize_environment` differs from the repository version, the installer first saves it as `<file>.bak.<timestamp>`.
 
 Optional language-tool bundles require explicit flags:
 
@@ -79,7 +81,7 @@ To prevent reproducible dependencies from consuming your persistent **5 GB `$HOM
 - `nodetmp prune [path]` (or `nmprune`): Offloads real dependency directories, removes unreferenced temporary dependency stores, prunes every superseded Codex package release, clears the NVM download cache, removes logs and ignored `dist` builds, and prunes Docker images unused by containers plus Docker build cache. Use `--dry-run` to preview local changes and Docker usage, or `--no-docker`, `--no-deps`, and `--no-binaries` to exclude a category. It also offloads the virtualenvs of Gemini plugins (`~/.gemini/config/plugins`, `~/.gemini/extensions`), and removes ignored PHPStan caches and stale Claude Code update downloads. When the disk is at least 80% full, it ends with the largest folders it left alone.
 - `nodetmp prune --transcripts`: Also deletes Claude Code session transcripts of 10 MB or more, including their subagents. **This cannot be undone, and those sessions can no longer be resumed**, so write handover notes first and check `--dry-run --transcripts`. Running sessions, sessions used in the last day, tool output, and memory files are kept. Change the limit with `NODETMP_TRANSCRIPT_MIN_MB`.
 
-`nodetmp` refuses to replace or remove symlinks it does not manage, except known legacy dependency stores under `/tmp`, which enforcement safely migrates. Transfers are copied to a staging directory before the persistent original is removed. Pruning keeps active dependency stores, current Codex releases, Claude Code versions that are running or still being installed, installed NVM runtimes, Docker images referenced by containers, and `dist` directories not confirmed ignored by Git. Set `NODETMP_STORE_DIR` to override its temporary storage root.
+`nodetmp` refuses to replace or remove symlinks it does not manage, except known legacy dependency stores under `/tmp`, which enforcement safely migrates. It never moves a directory that contains Git-tracked files, and it treats `vendor` and `target` as dependencies only next to a `composer.json` or `Cargo.toml`. Transfers are copied to a staging directory before the persistent original is removed. Pruning keeps active dependency stores, current Codex releases, Claude Code versions that are running or still being installed, installed NVM runtimes, Docker images referenced by containers, and `dist` directories not confirmed ignored by Git. Set `NODETMP_STORE_DIR` to override its temporary storage root.
 
 The installer and boot customization run `nodetmp enforce` automatically. Existing real dependency directories are moved to `/tmp`; after a Cloud Shell VM reset, broken managed links are recreated with empty targets (Gemini plugins get an empty virtualenv, which their launchers fill). Enforcement never downloads packages. Run the normal locked install command (`npm ci`, `composer install`, `uv sync`, and so on) when you first need a project in the new session. `nmfix` remains available when you explicitly want broken links restored and dependencies installed.
 
@@ -89,14 +91,45 @@ The cache setup is active in both login Bash and Zsh. It covers npm, pnpm, Yarn,
 
 `install.sh` copies `claude/skills/cloudshell` to `~/.claude/skills/cloudshell`. The skill tells Claude Code how to reclaim home storage with `nodetmp`, prune old Claude Code versions, and declutter Git worktrees. Its `scripts/worktrees.sh [--apply] [repo...]` fetches each repo under `~/work`, fast-forwards the local base branch (staging, develop, main, or master; override with `BASE=`), and removes clean worktrees already merged, rebased, or squash-merged into it. It runs as a dry run unless `--apply` is given.
 
+### Transfers between instances: `shellsync`
+
+`shellsync` copies files between Cloud Shell instances with rsync over Tailscale SSH. Both instances must be awake, on the same tailnet, and have `rsync` installed. Once per instance, run `sudo tailscale up --ssh` to log in, then `tailscale set --hostname=<unique-name>`.
+
+```bash
+shellsync ~/work/app/ USER@shell-two:work/app/            # Preview
+shellsync --apply ~/work/app/ USER@shell-two:work/app/    # Copy
+shellsync --apply ~/work/ USER@shell-two:work/ --include=.git    # Copy with Git history
+shellsync --apply --claude-sessions USER@shell-two        # Copy Claude Code sessions
+```
+
+`--claude-sessions` copies sessions and project memory from `~/.claude`, `~/.claude1` and `~/.claude2`, and renames the session folders for the other home directory so `/resume` finds them. It does not copy logins, but transcripts contain everything that was pasted or printed in a session. To check a finished copy, run the same command without `--apply`: it lists only what is missing or older at the destination.
+
+It never deletes files or overwrites newer ones at the destination. It skips `.git`, `node_modules`, `.venv`, `.next`, and links that point outside the source, such as `nodetmp` links. Run `shellsync --help` for details. Never copy `~/.tailscale` between instances; it holds the machine's private identity.
+
+If a connection fails:
+
+- **It prints "Tailscale SSH requires an additional check".** Open the printed link and approve it while the command is still waiting. By default, Tailscale asks again after 12 hours. To stop the prompts, change `"action": "check"` to `"action": "accept"` in the SSH rule of your tailnet policy; every device that rule covers can then log in without a browser check.
+- **Tailscale SSH is off, or `/var/log/tailscaled.log` says "no var root for ssh keys".** `tailscaled` was started without `--statedir`. On the affected instance, deploy the current `~/.customize_environment` with `install.sh`, then restart the daemon through it. This drops active Tailscale connections and also reruns the package setup:
+
+  ```bash
+  sudo pkill -x tailscaled; while pgrep -x tailscaled >/dev/null; do sleep 0.2; done
+  sudo bash ~/.customize_environment
+  sudo tailscale set --ssh
+  ```
+
+  Do not start it with `sudo tailscaled >/var/log/tailscaled.log`: your own shell opens the log file, not root, so it fails with "Permission denied".
+
 ### Development checks
 
 Run the dependency-free regression suite before changing `nodetmp`:
 
 ```bash
-bash -n bin/nodetmp install.sh claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment tests/nodetmp_test.sh
+bash -n bin/nodetmp bin/shellsync install.sh claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment tests/*.sh
 sh -n dotfiles/dependency-cache-env.sh
 zsh -n dotfiles/.zshrc dotfiles/.p10k.zsh
 ./tests/install_options_test.sh
 ./tests/nodetmp_test.sh
+./tests/install_deploy_test.sh
+./tests/worktrees_test.sh
+./tests/shellsync_test.sh
 ```

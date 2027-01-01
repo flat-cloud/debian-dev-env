@@ -23,14 +23,23 @@ merged() {
   [[ $(git cherry "$base" "$probe") == -* ]]
 }
 
-# Prints "path<TAB>branch<TAB>locked" for each worktree, main worktree first.
+# True when the reflog shows a commit made on this branch (or detached HEAD).
+# A fresh branch is an ancestor of base too, but it is new work, not merged work.
+has_own_commits() {
+  local wt=$1 br=$2 ref=HEAD
+  [[ -n $br ]] && ref=refs/heads/$br
+  [[ -n $(git -C "$wt" reflog show --format=%gs "$ref" -- 2>/dev/null | grep -E '^(commit|cherry-pick|am|revert)\b') ]]
+}
+
+# Prints "path<TAB>locked<TAB>branch" for each worktree, main worktree first.
+# Branch is last because read collapses the empty field of a detached worktree.
 list_worktrees() {
   git worktree list --porcelain | awk '
     /^worktree /{p=substr($0,10); b=""; l=0}
     /^branch /{b=substr($0,19)}
     /^locked/{l=1}
-    /^$/{print p "\t" b "\t" l; p=""}
-    END{if (p != "") print p "\t" b "\t" l}'
+    /^$/{print p "\t" l "\t" b; p=""}
+    END{if (p != "") print p "\t" l "\t" b}'
 }
 
 for repo in "${repos[@]}"; do (
@@ -58,7 +67,7 @@ for repo in "${repos[@]}"; do (
     if ! git merge-base --is-ancestor "$local_base" "$base"; then
       echo "  $local_base diverged from $base; not updated"
     else
-      holder=$(printf '%s\n' "${wts[@]}" | awk -F'\t' -v b="$local_base" '$2==b{print $1}')
+      holder=$(printf '%s\n' "${wts[@]}" | awk -F'\t' -v b="$local_base" '$3==b{print $1}')
       if ((!apply)); then
         echo "  would fast-forward $local_base to $base"
       elif [[ -z $holder ]]; then
@@ -72,7 +81,7 @@ for repo in "${repos[@]}"; do (
   fi
 
   for line in "${wts[@]:1}"; do
-    IFS=$'\t' read -r wt br locked <<<"$line"
+    IFS=$'\t' read -r wt locked br <<<"$line"
     [[ -d $wt ]] || continue
     if [[ $wt != "$HOME"/* ]]; then echo "  keep (outside home): $wt"; continue; fi
     if [[ $locked == 1 ]]; then echo "  keep (locked): $wt"; continue; fi
@@ -84,6 +93,11 @@ for repo in "${repos[@]}"; do (
       echo "  keep (unmerged: $ahead ahead, $behind behind): $wt [$br]"
       continue
     fi
+    if git merge-base --is-ancestor "$rev" "$base" && ! has_own_commits "$wt" "$br"; then
+      echo "  keep (no commits of its own): $wt [$br]"; continue
+    fi
+    ignored=$(git -C "$wt" status --porcelain --ignored | sed -n 's/^!! //p' | paste -sd ' ')
+    [[ -z $ignored ]] || echo "  ignored files deleted with $wt: $ignored"
     size=$(du -sh "$wt" 2>/dev/null | cut -f1)
     if ((apply)); then
       git worktree remove "$wt" && echo "  removed ($size): $wt" || continue

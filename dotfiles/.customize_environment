@@ -1,12 +1,48 @@
 #!/usr/bin/env bash
-# ~/.customize_environment - Cloud Shell Boot Customization Script
-# Executed automatically as root in the background upon container startup.
+# ~/.customize_environment - system setup for Cloud Shell and Debian/Ubuntu.
+# Cloud Shell runs it as root, in the background, at every VM boot. install.sh
+# runs it too, so this file is the only list of system packages.
 
 export DEBIAN_FRONTEND=noninteractive
+failed=()
+
+# Recreate /tmp targets for every managed dependency and cache symlink so
+# npm/composer/uv can write through them right after a VM recycle. This does
+# not install packages; normal npm/composer/uv commands repopulate /tmp.
+# It comes first because apt below can take minutes.
+for user_home in /home/*; do
+    [ -x "$user_home/.local/bin/nodetmp" ] || continue
+    runuser -u "$(stat -c %U "$user_home")" -- env HOME="$user_home" \
+        "$user_home/.local/bin/nodetmp" fix --no-install >>/var/log/nodetmp-boot.log 2>&1 || true
+done
+
 mkdir -p "$HOME/.cloudshell" && touch "$HOME/.cloudshell/no-apt-get-warning"
 
-# Update apt repositories and install required system tools
-apt-get update -q -y && apt-get install -q -y \
+is_installed() {
+    [ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" = installed ]
+}
+
+# Install the packages that are missing. If the batch fails, install them one
+# by one, so that a single unavailable package does not block the others.
+install_packages() {
+    local package
+    local missing=()
+    local apt=(apt-get -q -y -o DPkg::Lock::Timeout=300)
+    for package in "$@"; do
+        is_installed "$package" || missing+=("$package")
+    done
+    [ "${#missing[@]}" -gt 0 ] || return 0
+    "${apt[@]}" update
+    "${apt[@]}" install "${missing[@]}" && return 0
+    for package in "${missing[@]}"; do
+        "${apt[@]}" install "$package" || failed+=("$package")
+    done
+}
+
+new_postgres=false
+is_installed postgresql || new_postgres=true
+
+install_packages \
     zsh \
     jq \
     htop \
@@ -16,6 +52,9 @@ apt-get update -q -y && apt-get install -q -y \
     python3-pip \
     python3-venv \
     tmux \
+    rsync \
+    curl \
+    git \
     gh \
     postgresql \
     postgresql-contrib \
@@ -24,24 +63,72 @@ apt-get update -q -y && apt-get install -q -y \
 # Optional user-space Python tools are persistent and are installed only when
 # install.sh is explicitly run with -p. Do not reinstall them at VM startup.
 
-# Start PostgreSQL service and ensure local dev database
-service postgresql start
-su - postgres -c "psql -c \"CREATE USER postgres WITH SUPERUSER PASSWORD 'postgres';\" 2>/dev/null || true"
-su - postgres -c "createdb dev 2>/dev/null || true"
-
-# Start Nginx web server
-service nginx start
-
-# Ensure cloudflared is installed in /usr/local/bin
-if [ ! -f /usr/local/bin/cloudflared ]; then
-    curl -L -s https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared
+# Start PostgreSQL and ensure the local dev database. Only a server that this
+# script has just installed gets the well-known password; it listens on
+# localhost. An existing server keeps its logins.
+if is_installed postgresql; then
+    service postgresql start || failed+=("postgresql service")
+    if [ "$new_postgres" = true ]; then
+        su - postgres -c "psql -qc \"ALTER USER postgres PASSWORD 'postgres'\"" || failed+=("postgres password")
+    fi
+    su - postgres -c "createdb dev 2>/dev/null || true"
 fi
 
-# Recreate /tmp targets for every managed dependency and cache symlink so
-# npm/composer/uv can write through them right after a VM recycle. This does
-# not install packages; normal npm/composer/uv commands repopulate /tmp.
-for user_home in /home/*; do
-    [ -x "$user_home/.local/bin/nodetmp" ] || continue
-    runuser -u "$(stat -c %U "$user_home")" -- env HOME="$user_home" \
-        "$user_home/.local/bin/nodetmp" fix --no-install >>/var/log/nodetmp-boot.log 2>&1 || true
-done
+# Start Nginx web server
+if is_installed nginx; then
+    service nginx start || failed+=("nginx service")
+fi
+
+# Ensure cloudflared is installed in /usr/local/bin. Download to a temporary
+# file, so that a failed download never becomes the program.
+if [ ! -x /usr/local/bin/cloudflared ]; then
+    download="$(mktemp)"
+    if curl -fsSL --retry 3 -o "$download" \
+        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$(dpkg --print-architecture)"; then
+        install -m 755 "$download" /usr/local/bin/cloudflared
+    else
+        failed+=(cloudflared)
+    fi
+    rm -f "$download"
+fi
+
+# Re-install tailscale and its keyring if the ephemeral root was recycled.
+if ! command -v tailscale >/dev/null 2>&1; then
+    repository="$(. /etc/os-release && echo "https://pkgs.tailscale.com/stable/$ID/$VERSION_CODENAME")"
+    mkdir -p /usr/share/keyrings
+    if curl -fsSL "$repository.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg &&
+        curl -fsSL "$repository.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list; then
+        install_packages tailscale tailscale-archive-keyring
+    else
+        failed+=(tailscale)
+    fi
+fi
+
+# Run tailscaled with its state in the Cloud Shell user's persistent home, and
+# let that user run the tailscale CLI without sudo.
+# Tailscale SSH stores its host keys in --statedir and is disabled without it.
+ts_user="$(id -nu 1000 2>/dev/null)"
+ts_home="$(getent passwd 1000 | cut -d: -f6)"
+if [ -n "$ts_home" ] && [ -x /usr/sbin/tailscaled ] && ! pgrep -x tailscaled >/dev/null 2>&1; then
+    mkdir -p "$ts_home/.tailscale" /var/run/tailscale
+    nohup /usr/sbin/tailscaled --state="$ts_home/.tailscale/tailscaled.state" \
+        --statedir="$ts_home/.tailscale" \
+        --socket=/var/run/tailscale/tailscaled.sock </dev/null >/var/log/tailscaled.log 2>&1 &
+    for _ in $(seq 1 20); do
+        if [ -S /var/run/tailscale/tailscaled.sock ]; then
+            tailscale --socket=/var/run/tailscale/tailscaled.sock set --operator="$ts_user" >/dev/null 2>&1 || true
+            break
+        fi
+        sleep 0.2
+    done
+fi
+
+# Laravel test suites use in-memory SQLite.
+if command -v php >/dev/null 2>&1 && ! php -m 2>/dev/null | grep -i pdo_sqlite >/dev/null; then
+    install_packages "php$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')-sqlite3"
+fi
+
+if [ "${#failed[@]}" -gt 0 ]; then
+    printf 'System setup could not complete: %s\n' "$(printf '%s, ' "${failed[@]}" | sed 's/, $//')" >&2
+    exit 1
+fi

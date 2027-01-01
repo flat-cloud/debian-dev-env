@@ -59,6 +59,22 @@ EOF
 chmod +x "$TEST_ROOT/bin/npm"
 export TEST_ROOT
 export PATH="$TEST_ROOT/bin:$PATH"
+
+# Home-wide prunes below reach Docker, so stub it before any nodetmp call.
+cat >"$TEST_ROOT/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$TEST_ROOT/docker-calls"
+case "$*" in
+    info) exit 0 ;;
+    "system df") printf 'TYPE TOTAL ACTIVE SIZE RECLAIMABLE\n'; exit 0 ;;
+    "image prune --all --force") exit 0 ;;
+    "builder prune --all --force") exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$TEST_ROOT/bin/docker"
+[[ "$(command -v docker)" == "$TEST_ROOT/bin/docker" ]] || fail "docker is not stubbed"
+
 "$NODETMP" help >/dev/null
 [[ ! -e "$TEST_ROOT/npm-calls" ]] || fail "help executed npm"
 
@@ -252,18 +268,7 @@ assert_file "$prune_project/node_modules/example"
 [[ ! -d "$orphan_store" ]] || fail "tagged orphan dependency store should have been removed"
 
 # Prune: Docker dry-run reports usage; a real run prunes only unused images and build cache.
-cat >"$TEST_ROOT/bin/docker" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$TEST_ROOT/docker-calls"
-case "$*" in
-    info) exit 0 ;;
-    "system df") printf 'TYPE TOTAL ACTIVE SIZE RECLAIMABLE\n'; exit 0 ;;
-    "image prune --all --force") exit 0 ;;
-    "builder prune --all --force") exit 0 ;;
-    *) exit 1 ;;
-esac
-EOF
-chmod +x "$TEST_ROOT/bin/docker"
+: >"$TEST_ROOT/docker-calls"
 "$NODETMP" prune "$HOME" --dry-run --no-deps --no-binaries >/dev/null
 docker_dry_calls="$(<"$TEST_ROOT/docker-calls")"
 assert_contains "system df" "$docker_dry_calls"
@@ -442,5 +447,161 @@ assert_contains "~/.claude/projects  (Claude transcripts: nodetmp prune --transc
 [[ "$report" != *"~/bulk"$'\n'* ]] || fail "the report counted a folder twice"
 report="$(NODETMP_REPORT_PERCENT=101 NODETMP_REPORT_MIN_MB=2 "$NODETMP" prune "$HOME" --dry-run --no-docker)"
 [[ "$report" != *"prune leaves alone"* ]] || fail "the report appeared on a disk with room"
+
+# Source directories named vendor/target stay put: without a manifest, and when
+# Git tracks their files even though a manifest exists.
+source_repo="$HOME/projects/source-repo"
+tracked_repo="$HOME/projects/tracked-repo"
+mkdir -p -- "$source_repo/vendor" "$source_repo/target" "$tracked_repo/vendor"
+printf '{}\n' >"$source_repo/package.json"
+printf 'source\n' | tee "$source_repo/vendor/lib.go" "$source_repo/target/x" "$tracked_repo/vendor/lib.php" >/dev/null
+printf '{}\n' >"$tracked_repo/composer.json"
+git -C "$tracked_repo" init -q
+git -C "$tracked_repo" add -A
+"$NODETMP" enforce "$HOME" >/dev/null 2>&1
+"$NODETMP" prune "$HOME" --no-docker --no-binaries >/dev/null
+for path in "$source_repo/vendor" "$source_repo/target" "$tracked_repo/vendor"; do
+    assert_directory "$path"
+    assert_not_symlink "$path"
+done
+
+# Read-only directories, as in Go's module cache, can be moved and replaced.
+rm -f -- "$HOME/gopath/pkg"
+for pass in 1 2; do
+    mkdir -p -- "$HOME/gopath/pkg/mod/x@v$pass"
+    printf 'module\n' >"$HOME/gopath/pkg/mod/x@v$pass/file"
+    chmod 555 "$HOME/gopath/pkg/mod/x@v$pass"
+    "$NODETMP" enforce "$HOME" >/dev/null 2>&1 || fail "read-only cache broke enforce"
+    assert_symlink "$HOME/gopath/pkg"
+    assert_file "$HOME/gopath/pkg/mod/x@v$pass/file"
+    rm -f -- "$HOME/gopath/pkg"
+done
+chmod -R u+w "$NODETMP_STORE_DIR"
+
+# Unmanaged links are reported, but the other targets, projects and caches are
+# still processed.
+mixed="$HOME/mixed"
+mkdir -p -- "$mixed/bad/vendor" "$mixed/good-a/node_modules" "$mixed/good-b/node_modules" "$HOME/user-cache"
+for name in bad good-a good-b; do printf '{}\n' >"$mixed/$name/package.json"; done
+printf '{}\n' >"$mixed/bad/composer.json"
+ln -s -- "$external" "$mixed/bad/node_modules"
+rm -f -- "$HOME/.npm" "$HOME/.cache/uv"
+ln -s -- "$HOME/user-cache" "$HOME/.npm"
+if "$NODETMP" enforce "$HOME" >"$TEST_ROOT/mixed.log" 2>&1; then
+    fail "enforce hid an unmanaged link failure"
+fi
+assert_contains "Enforcement complete" "$(<"$TEST_ROOT/mixed.log")"
+assert_equals "$external" "$(readlink -- "$mixed/bad/node_modules")"
+assert_equals "$HOME/user-cache" "$(readlink -- "$HOME/.npm")"
+assert_symlink "$mixed/bad/vendor"
+assert_symlink "$mixed/good-a/node_modules"
+assert_symlink "$mixed/good-b/node_modules"
+assert_symlink "$HOME/.cache/uv"
+
+# The sections below use a fresh home without the broken projects above.
+export HOME="$TEST_ROOT/home2" NODETMP_STORE_DIR="$TEST_ROOT/store2"
+mkdir -p -- "$HOME"
+new_project() {
+    mkdir -p -- "$HOME/$1/node_modules"
+    printf '{}\n' >"$HOME/$1/package.json"
+    printf 'dependency\n' >"$HOME/$1/node_modules/example"
+}
+
+# npm replaces a linked node_modules with a real directory. Install must leave
+# the packages in the store and the link in place, and pass on npm's options
+# and exit status, with and without mount namespaces.
+cat >"$TEST_ROOT/bin/npm" <<'EOF'
+#!/usr/bin/env bash
+[[ ! -L node_modules ]] || rm node_modules
+mkdir -p node_modules
+printf '%s\n' "$*" >node_modules/installed
+[[ "$*" != *--fail* ]] || exit 7
+EOF
+new_project npm-project
+for mode in namespace fallback; do
+    if [[ "$mode" == fallback ]]; then
+        printf '#!/bin/sh\nexit 1\n' >"$TEST_ROOT/bin/unshare"
+        chmod +x "$TEST_ROOT/bin/unshare"
+    fi
+    (cd -- "$HOME/npm-project" && "$NODETMP" install "--mode=$mode" >/dev/null 2>&1)
+    assert_symlink "$HOME/npm-project/node_modules"
+    assert_equals "install --mode=$mode" "$(<"$HOME/npm-project/node_modules/installed")"
+    status=0
+    (cd -- "$HOME/npm-project" && "$NODETMP" install --fail >/dev/null 2>&1) || status=$?
+    assert_equals 7 "$status"
+    assert_symlink "$HOME/npm-project/node_modules"
+done
+rm -f -- "$TEST_ROOT/bin/unshare"
+
+# References from a dependency to its project still resolve: npm workspaces use
+# ../packages/x and Composer uses ../app.
+new_project workspaces
+mkdir -p -- "$HOME/workspaces/packages/a"
+printf 'source\n' >"$HOME/workspaces/packages/a/index.js"
+ln -s ../packages/a "$HOME/workspaces/node_modules/a"
+"$NODETMP" link "$HOME/workspaces" --dry-run >/dev/null
+assert_not_symlink "$HOME/workspaces/node_modules"
+"$NODETMP" link "$HOME/workspaces" >/dev/null
+assert_file "$HOME/workspaces/node_modules/a/index.js"
+
+# A renamed project keeps its dependencies. A copied project starts empty and
+# leaves the original alone.
+new_project before
+"$NODETMP" link "$HOME/before" >/dev/null
+mv -- "$HOME/before" "$HOME/after"
+"$NODETMP" enforce --no-caches >/dev/null
+assert_file "$HOME/after/node_modules/example"
+cp -a -- "$HOME/after" "$HOME/copy"
+"$NODETMP" enforce --no-caches >/dev/null
+assert_file "$HOME/after/node_modules/example"
+assert_directory "$HOME/copy/node_modules"
+[[ ! -e "$HOME/copy/node_modules/example" ]] || fail "a copied project shares the original's dependencies"
+
+# clean acts on the named project, and --help never runs a command.
+(cd -- "$HOME/after" && "$NODETMP" clean --help >/dev/null && "$NODETMP" clean "$HOME/copy" >/dev/null)
+assert_file "$HOME/after/node_modules/example"
+[[ ! -L "$HOME/copy/node_modules" ]] || fail "clean ignored its path"
+if "$NODETMP" clean --typo >/dev/null 2>&1; then fail "clean accepted an unknown option"; fi
+assert_contains "Status for $HOME/after" "$("$NODETMP" status "$HOME/after")"
+
+# fix uses the package manager of the lockfile and reports a failed virtualenv.
+for name in npm yarn; do
+    printf '#!/bin/sh\necho %s >>"$TEST_ROOT/managers"\n' "$name" >"$TEST_ROOT/bin/$name"
+    chmod +x "$TEST_ROOT/bin/$name"
+done
+new_project yarn-project
+touch -- "$HOME/yarn-project/yarn.lock"
+"$NODETMP" link "$HOME/yarn-project" >/dev/null
+rm -rf -- "$NODETMP_STORE_DIR"
+"$NODETMP" fix "$HOME/yarn-project" >/dev/null
+assert_equals yarn "$(<"$TEST_ROOT/managers")"
+mkdir -p -- "$HOME/python/.venv"
+touch -- "$HOME/python/pyproject.toml"
+"$NODETMP" link "$HOME/python" >/dev/null
+rm -rf -- "$NODETMP_STORE_DIR"
+printf '#!/bin/sh\nexit 1\n' >"$TEST_ROOT/bin/python3"
+chmod +x "$TEST_ROOT/bin/python3"
+if "$NODETMP" fix "$HOME/python" >/dev/null 2>&1; then fail "fix hid a failed virtualenv"; fi
+rm -f -- "$TEST_ROOT/bin/python3"
+
+# Oh My Zsh names its completion dump after the short host name.
+printf '#!/bin/sh\necho box.example.com\n' >"$TEST_ROOT/bin/hostname"
+chmod +x "$TEST_ROOT/bin/hostname"
+touch -- "$HOME/.zcompdump-box-5.9"
+"$NODETMP" prune --no-docker --no-deps >/dev/null
+assert_file "$HOME/.zcompdump-box-5.9"
+
+# A shell with its own TMPDIR still recognizes the links that boot created.
+mkdir -p -- "$HOME/boot-link"
+printf '{}\n' >"$HOME/boot-link/package.json"
+ln -s -- "/tmp/dev_tmp_store/$UID/nodetmp-test-missing/node_modules" "$HOME/boot-link/node_modules"
+TMPDIR="$TEST_ROOT" "$NODETMP" link "$HOME/boot-link" --dry-run >/dev/null || \
+    fail "TMPDIR changed which links are managed"
+
+# A store that someone else could control is refused.
+ln -s -- "$TEST_ROOT/store2" "$TEST_ROOT/linked-store"
+if NODETMP_STORE_DIR="$TEST_ROOT/linked-store" "$NODETMP" link "$HOME/after" >/dev/null 2>&1; then
+    fail "a symlinked store was accepted"
+fi
 
 echo "PASS: nodetmp regression tests"

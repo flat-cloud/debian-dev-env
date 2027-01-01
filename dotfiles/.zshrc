@@ -25,7 +25,14 @@ ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=244'
 
 # Persistent GCP Vertex AI Environment Variables
 export GOOGLE_GENAI_USE_VERTEXAI=True
-export GOOGLE_CLOUD_PROJECT="$(gcloud config get-value project 2>/dev/null)"
+# Read the project from gcloud's active configuration. Starting gcloud itself
+# would add more than a second to every new shell.
+() {
+  local config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}" name project
+  name="${CLOUDSDK_ACTIVE_CONFIG_NAME:-$(cat "$config/active_config" 2>/dev/null)}"
+  project="${CLOUDSDK_CORE_PROJECT:-$(sed -n 's/^project *= *//p' "$config/configurations/config_${name:-default}" 2>/dev/null)}"
+  [[ -z "$project" ]] || export GOOGLE_CLOUD_PROJECT="$project"
+}
 export GOOGLE_CLOUD_LOCATION="us-central1"
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -67,6 +74,13 @@ alias ngconf="sudo nano /etc/nginx/sites-available/default"
 
 # Cloudflare Tunnel Alias
 alias cftunnel="cloudflared tunnel --url"
+
+# Additional Claude accounts (keep default ~/.claude account intact)
+claude1() { CLAUDE_CONFIG_DIR="$HOME/.claude1" claude "$@"; }
+claude2() { CLAUDE_CONFIG_DIR="$HOME/.claude2" claude "$@"; }
+
+# Your own settings. install.sh replaces this file, but never that one.
+[[ ! -r ~/.zshrc.local ]] || source ~/.zshrc.local
 
 # zsh-syntax-highlighting must be sourced after Powerlevel10k and every other
 # ZLE integration. Limit the inspected buffer to prevent large pastes from

@@ -2,7 +2,7 @@
 # Disposable dependency caches for storage-constrained Cloud Shell sessions.
 
 _cloudshell_dep_uid="${UID:-$(id -u)}"
-_cloudshell_dep_root="${NODETMP_STORE_DIR:-${TMPDIR:-/tmp}/dev_tmp_store/${_cloudshell_dep_uid}}/cache"
+_cloudshell_dep_root="${NODETMP_STORE_DIR:-/tmp/dev_tmp_store/${_cloudshell_dep_uid}}/cache"
 
 export NPM_CONFIG_CACHE="$_cloudshell_dep_root/npm"
 export YARN_CACHE_FOLDER="$_cloudshell_dep_root/yarn"

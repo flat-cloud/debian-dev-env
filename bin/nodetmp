@@ -3,7 +3,8 @@
 
 set -Eeuo pipefail
 
-readonly STORE_ROOT="${NODETMP_STORE_DIR:-${TMPDIR:-/tmp}/dev_tmp_store/${UID}}"
+# Not under $TMPDIR: the boot script and every shell must agree on one place.
+readonly STORE_ROOT="${NODETMP_STORE_DIR:-/tmp/dev_tmp_store/${UID}}"
 readonly LEGACY_STORE_ROOT="${TMPDIR:-/tmp}/dev_tmp_store"
 readonly SCAN_DEPTH="${NODETMP_SCAN_DEPTH:-8}"
 DRY_RUN=false
@@ -41,15 +42,17 @@ Usage: nodetmp [command] [options]
 
 Commands:
   enforce [path]    Recursively offload dependencies, repair links, cache, and prune
-  link [path]       Offload dependencies for one project
-  install, i        Ensure /tmp symlinks exist, then run `npm install`
+  link [path]       Offload dependencies for one project (--dry-run to preview)
+  install, i        Ensure /tmp symlinks exist, then run `npm install` with the
+                    given options. Use this instead of plain npm, which replaces
+                    the link with a real directory on persistent storage
   venv              Ensure /tmp .venv exists, then create a virtualenv
-  status, s         Check dependency status for the current project
+  status, s [path]  Check dependency status for one project
   scan [path]       Audit dependency locations without changing them
   fix, repair       Re-create missing /tmp targets for managed links and caches
-  clean             Remove managed symlinks and temp data for the current project
+  clean [path]      Remove managed symlinks and temp data for one project
   prune [path]      Prune Docker data, dependencies, caches, ignored builds, and old binaries
-  help              Display this help message
+  help              Display this help message (also: nodetmp COMMAND --help)
 
 Supported project directories:
   node_modules      package.json
@@ -100,6 +103,16 @@ fail() {
     return 1
 }
 
+# Run a command so that its failure neither exits the script nor disables
+# errexit inside it (as `if cmd` or `cmd ||` would). Sets ISOLATED_STATUS.
+ISOLATED_STATUS=0
+run_isolated() {
+    set +e
+    (set -e; "$@")
+    ISOLATED_STATUS=$?
+    set -e
+}
+
 canonical_directory() {
     local directory="$1"
     [[ -d "$directory" ]] || fail "directory does not exist: $directory"
@@ -139,6 +152,32 @@ ensure_project_store() {
     fi
 }
 
+# /tmp is shared, and the code in the store gets executed. Refuse a store that
+# another user prepared.
+check_store_owner() {
+    [[ ! -e "$STORE_ROOT" && ! -L "$STORE_ROOT" ]] && return 0
+    [[ -O "$STORE_ROOT" && ! -L "$STORE_ROOT" ]] || \
+        fail "$STORE_ROOT is a symlink or belongs to another user; refusing to use it"
+}
+
+# Dependencies refer to their project through "..": npm links a workspace as
+# ../packages/x, and Composer maps App\ to ../app. From the store, ".." is the
+# store itself, so give it a link to every visible entry of the project.
+mirror_project() {
+    local project_path="$1"
+    local store="$2"
+    local entry
+    local -a entries=()
+
+    for entry in "$project_path"/*; do
+        case "${entry##*/}" in
+            node_modules|vendor|target|'*') ;;
+            *) entries+=("$entry") ;;
+        esac
+    done
+    [[ "${#entries[@]}" -eq 0 ]] || ln -sfn -t "$store" -- "${entries[@]}"
+}
+
 get_project_targets() {
     local project_path="$1"
     PROJECT_TARGETS=()
@@ -146,7 +185,9 @@ get_project_targets() {
     if [[ -f "$project_path/package.json" || -e "$project_path/node_modules" || -L "$project_path/node_modules" ]]; then
         PROJECT_TARGETS+=(node_modules)
     fi
-    if [[ -f "$project_path/composer.json" || -e "$project_path/vendor" || -L "$project_path/vendor" ]]; then
+    # vendor and target are also common names for source directories, so a real
+    # directory needs its manifest before it counts as a dependency.
+    if [[ -f "$project_path/composer.json" || -L "$project_path/vendor" ]]; then
         PROJECT_TARGETS+=(vendor)
     fi
     if [[ -f "$project_path/pyproject.toml" || -f "$project_path/requirements.txt" || \
@@ -154,7 +195,7 @@ get_project_targets() {
           -e "$project_path/.venv" || -L "$project_path/.venv" ]]; then
         PROJECT_TARGETS+=(.venv)
     fi
-    if [[ -f "$project_path/Cargo.toml" || -e "$project_path/target" || -L "$project_path/target" ]]; then
+    if [[ -f "$project_path/Cargo.toml" || -L "$project_path/target" ]]; then
         PROJECT_TARGETS+=(target)
     fi
     if [[ -f "$project_path/next.config.js" || -f "$project_path/next.config.mjs" || \
@@ -167,7 +208,7 @@ is_managed_target() {
     local target="$1"
 
     case "$target" in
-        "$STORE_ROOT"/*|"$LEGACY_STORE_ROOT"/*) return 0 ;;
+        "$STORE_ROOT"/*|"$LEGACY_STORE_ROOT"/*|/tmp/dev_tmp_store/*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -185,6 +226,20 @@ is_legacy_ephemeral_target() {
     esac
 }
 
+# Go's module cache contains read-only directories, which defeat plain rm -rf.
+remove_tree() {
+    rm -rf -- "$1" 2>/dev/null && return 0
+    [[ -L "$1" ]] || chmod -R u+rwX -- "$1" 2>/dev/null || true
+    rm -rf -- "$1"
+}
+
+has_tracked_files() {
+    local project_path="$1"
+    local target_name="$2"
+    [[ -d "$project_path/$target_name" && ! -L "$project_path/$target_name" ]] || return 1
+    [[ -n "$(git -C "$project_path" ls-files -- "$target_name" 2>/dev/null)" ]]
+}
+
 copy_then_remove() {
     local source="$1"
     local destination="$2"
@@ -194,17 +249,30 @@ copy_then_remove() {
 
     # Copy first so a failed cross-filesystem transfer leaves the source intact.
     # Stage on the destination filesystem so stale temp contents cannot be merged.
-    rm -rf -- "$staging"
+    remove_tree "$staging"
     mkdir -p -- "$staging"
     if ! cp -a -- "$source/." "$staging/"; then
-        rm -rf -- "$staging"
+        remove_tree "$staging"
         fail "could not copy $source; the original directory was left untouched"
         return 1
     fi
 
-    rm -rf -- "$destination"
+    remove_tree "$destination"
     mv -- "$staging" "$destination"
-    rm -rf -- "$source"
+    remove_tree "$source"
+}
+
+# True when the project that a store was made for still links to it. A copied
+# project has the same link as its original and must not take its contents.
+used_by_other_project() {
+    local store_target="$1"
+    local source="$2"
+    local owner=""
+
+    IFS= read -r owner 2>/dev/null <"$(dirname -- "$store_target")/.nodetmp-project" || true
+    [[ -n "$owner" ]] || return 1
+    owner="$owner/$(basename -- "$source")"
+    [[ "$owner" != "$source" && "$(readlink -- "$owner" 2>/dev/null)" == "$store_target" ]]
 }
 
 link_directory() {
@@ -239,6 +307,15 @@ link_directory() {
             else
                 echo "🔧 Adopting broken legacy link: $source -> $destination"
             fi
+        elif [[ -d "$current_target" && ! -d "$destination" ]] && \
+             ! used_by_other_project "$current_target" "$source"; then
+            if [[ "$DRY_RUN" == true ]]; then
+                echo "[dry-run] Would keep the contents of $current_target in $destination"
+                return 0
+            fi
+            echo "🔄 Project moved; keeping its dependencies: $current_target"
+            mkdir -p -- "$(dirname -- "$destination")"
+            mv -- "$current_target" "$destination"
         fi
         if [[ "$DRY_RUN" == true ]]; then
             echo "[dry-run] Would recreate $source -> $destination"
@@ -269,15 +346,30 @@ link_target() {
     local target_name="$2"
     local store="$3"
 
+    if has_tracked_files "$project_path" "$target_name"; then
+        echo "⚠️  Skipping $project_path/$target_name: it contains Git-tracked files" >&2
+        return 0
+    fi
     link_directory "$project_path/$target_name" "$store/$target_name"
+    [[ "$DRY_RUN" == true ]] || mirror_project "$project_path" "$store"
 }
 
 do_link() {
-    local requested_path="${1:-$PWD}"
+    local requested_path="$PWD"
     local project_path
     local project_name
     local store
     local target_name
+    local argument
+    local failed=0
+
+    for argument in "$@"; do
+        case "$argument" in
+            --dry-run) DRY_RUN=true ;;
+            -*) fail "unknown link option: $argument"; return 1 ;;
+            *) requested_path="$argument" ;;
+        esac
+    done
 
     project_path="$(canonical_directory "$requested_path")"
     if [[ ! -w "$project_path" ]]; then
@@ -299,8 +391,10 @@ do_link() {
     fi
 
     for target_name in "${PROJECT_TARGETS[@]}"; do
-        link_target "$project_path" "$target_name" "$store"
+        run_isolated link_target "$project_path" "$target_name" "$store"
+        [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
     done
+    [[ "$failed" -eq 0 ]] || fail "$failed target(s) in $project_path could not be offloaded"
 }
 
 # Print every tool plugin that declares a Python environment, NUL separated.
@@ -332,17 +426,21 @@ do_caches() {
     local source
     local project_path
     local cache_name
+    local failed=0
 
     echo "🗃️  Offloading existing package and browser caches..."
     for spec in "${CACHE_SPECS[@]}"; do
         source="${spec%%|*}"
         cache_name="${spec##*|}"
-        link_directory "$source" "$STORE_ROOT/cache/$cache_name"
+        run_isolated link_directory "$source" "$STORE_ROOT/cache/$cache_name"
+        [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
     done
     while IFS= read -r -d '' project_path; do
         [[ -d "$project_path/.venv" && ! -L "$project_path/.venv" ]] || continue
-        offload_tool_venv "$project_path"
+        run_isolated offload_tool_venv "$project_path"
+        [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
     done < <(tool_venv_projects)
+    [[ "$failed" -eq 0 ]] || fail "$failed cache(s) could not be offloaded"
 }
 
 do_enforce() {
@@ -352,6 +450,7 @@ do_enforce() {
     local manifest
     local project_path
     local count=0
+    local failed=0
     local argument
     declare -A seen_projects=()
 
@@ -373,7 +472,8 @@ do_enforce() {
             continue
         fi
         seen_projects["$project_path"]=1
-        do_link "$project_path"
+        run_isolated do_link "$project_path"
+        [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
         count=$((count + 1))
     done < <(
         find "$search_path" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
@@ -388,7 +488,8 @@ do_enforce() {
     )
 
     if [[ "$include_caches" == true && "$search_path" == "$HOME" ]]; then
-        do_caches
+        run_isolated do_caches
+        [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
         # Enforcement already handled dependencies. Keep automatic boot/install
         # enforcement from unexpectedly pruning the machine-wide Docker daemon.
         do_prune "$HOME" --no-docker --no-deps --no-report
@@ -399,16 +500,48 @@ do_enforce() {
     else
         echo "✅ Enforcement complete; inspected $count project(s)."
     fi
+    [[ "$failed" -eq 0 ]] || fail "$failed project(s) or cache set(s) had errors; see the messages above"
+}
+
+# npm deletes a node_modules symlink and creates a real directory, on persistent
+# storage. In a private mount namespace it sees a real directory that is the
+# store, and nothing changes for other processes. Where the kernel does not
+# allow that, install normally and move the result afterwards.
+install_node_modules() {
+    local project_path="$1"
+    local modules="$project_path/node_modules"
+    local store_modules
+    local status=0
+    local -a namespace=(unshare --user --map-current-user --keep-caps --mount)
+    shift
+
+    if [[ ! -L "$modules" ]]; then
+        (cd -- "$project_path" && "$@")
+        return
+    fi
+    store_modules="$(readlink -- "$modules")"
+    if "${namespace[@]}" bash -c 'mount --bind "$1" "$1"' _ "$store_modules" 2>/dev/null; then
+        rm -f -- "$modules"
+        mkdir -- "$modules"
+        # An interrupted install must not leave the project without its link.
+        trap 'rmdir -- "$modules" 2>/dev/null && ln -s -- "$store_modules" "$modules"; trap - EXIT' EXIT
+        (cd -- "$project_path" && "${namespace[@]}" bash -c \
+            'mount --bind "$1" node_modules && shift && exec "$@"' _ "$store_modules" "$@") || status=$?
+        trap - EXIT
+        rmdir -- "$modules" || fail "another process wrote to $modules during the install"
+        ln -s -- "$store_modules" "$modules"
+    else
+        (cd -- "$project_path" && "$@") || status=$?
+        [[ -L "$modules" ]] || link_directory "$modules" "$store_modules"
+    fi
+    return "$status"
 }
 
 do_install() {
+    [[ -f package.json ]] || fail "package.json not found in $PWD"
     do_link "$PWD"
-    if [[ -f package.json ]]; then
-        echo "📥 Running npm install..."
-        npm install "$@"
-    else
-        fail "package.json not found in $PWD"
-    fi
+    echo "📥 Running npm install..."
+    install_node_modules "$PWD" npm install "$@"
 }
 
 do_venv() {
@@ -428,8 +561,8 @@ do_venv() {
 }
 
 print_target_status() {
-    local target_name="$1"
-    local target_path="$PWD/$target_name"
+    local target_name="$2"
+    local target_path="$1/$target_name"
     local link_destination
     local size
 
@@ -450,17 +583,32 @@ print_target_status() {
 }
 
 do_status() {
+    local project_path
     local target_name
 
-    echo "📊 Status for $PWD:"
-    get_project_targets "$PWD"
+    project_path="$(canonical_directory "${1:-$PWD}")"
+    echo "📊 Status for $project_path:"
+    get_project_targets "$project_path"
     if [[ "${#PROJECT_TARGETS[@]}" -eq 0 ]]; then
         echo "  No supported dependency directories detected."
         return 0
     fi
     for target_name in "${PROJECT_TARGETS[@]}"; do
-        print_target_status "$target_name"
+        print_target_status "$project_path" "$target_name"
     done
+}
+
+# The lockfile decides: npm would write a second one beside another manager's.
+node_package_manager() {
+    if [[ -f "$1/pnpm-lock.yaml" ]]; then
+        printf 'pnpm'
+    elif [[ -f "$1/yarn.lock" ]]; then
+        printf 'yarn'
+    elif [[ -f "$1/bun.lock" || -f "$1/bun.lockb" ]]; then
+        printf 'bun'
+    else
+        printf 'npm'
+    fi
 }
 
 restore_managed_link() {
@@ -470,6 +618,7 @@ restore_managed_link() {
     local target_name
     local store
     local new_target
+    local manager
 
     project_path="$(dirname -- "$link_path")"
     target_name="$(basename -- "$link_path")"
@@ -485,12 +634,14 @@ restore_managed_link() {
     mkdir -p -- "$new_target"
     rm -f -- "$link_path"
     ln -s -- "$new_target" "$link_path"
+    mirror_project "$project_path" "$store"
     echo "🔧 Restored: $link_path -> $new_target"
 
     [[ "$FIX_INSTALL" == true ]] || return 0
     if [[ "$target_name" == node_modules && -f "$project_path/package.json" ]]; then
-        echo "📥 Running npm install in $project_path..."
-        (cd -- "$project_path" && npm install)
+        manager="$(node_package_manager "$project_path")"
+        echo "📥 Running $manager install in $project_path..."
+        install_node_modules "$project_path" "$manager" install
     elif [[ "$target_name" == vendor && -f "$project_path/composer.json" ]]; then
         echo "📥 Running composer install in $project_path..."
         (cd -- "$project_path" && composer install --no-interaction)
@@ -543,14 +694,12 @@ do_fix() {
     while IFS= read -r -d '' link_path; do
         [[ ! -e "$link_path" ]] || continue
         target="$(readlink -- "$link_path")"
-        if restore_managed_link "$link_path" "$target"; then
-            count=$((count + 1))
-        else
-            case $? in
-                2) skipped=$((skipped + 1)) ;;
-                *) failed=$((failed + 1)) ;;
-            esac
-        fi
+        run_isolated restore_managed_link "$link_path" "$target"
+        case "$ISOLATED_STATUS" in
+            0) count=$((count + 1)) ;;
+            2) skipped=$((skipped + 1)) ;;
+            *) failed=$((failed + 1)) ;;
+        esac
     done < <(find "$search_path" -mindepth 1 -maxdepth "$SCAN_DEPTH" \
         \( -type d \( -name '.*' ! -name .worktrees -o -name gopath \) -prune \) -o \
         \( -name node_modules -o -name vendor -o -name .venv -o -name target -o -name .next \) \
@@ -626,7 +775,8 @@ do_clean() {
     local link_path
     local link_destination
 
-    project_path="$(pwd -P)"
+    [[ "${1:-}" != -* ]] || fail "unknown clean option: $1"
+    project_path="$(canonical_directory "${1:-$PWD}")"
     store="$(get_project_tmp_store "$project_path")"
     get_project_targets "$project_path"
 
@@ -644,7 +794,7 @@ do_clean() {
     done
 
     if [[ -d "$store" ]]; then
-        rm -rf -- "$store"
+        remove_tree "$store"
         echo "🧹 Removed temp store: $store"
     fi
 }
@@ -752,7 +902,7 @@ prune_remove() {
     local kib
     kib="$(path_kib "$path")"
     if [[ "$DRY_RUN" == false ]]; then
-        rm -rf -- "$path"
+        remove_tree "$path"
     fi
     prune_record remove "$label" "$kib"
 }
@@ -778,6 +928,10 @@ prune_dependencies() {
         project_supports_target "$project_path" "$target_name" || continue
         if [[ ! -w "$project_path" ]]; then
             prune_warn "Skipping non-writable dependency: $(display_path "$target_path")"
+            continue
+        fi
+        if has_tracked_files "$project_path" "$target_name"; then
+            prune_warn "Skipping Git-tracked directory: $(display_path "$target_path")"
             continue
         fi
         kib="$(path_kib "$target_path")"
@@ -1051,7 +1205,9 @@ prune_editor_logs() {
 prune_zcompdump() {
     local current_host
     local path
+    # Oh My Zsh names the file after the short host name.
     current_host="$(hostname 2>/dev/null || true)"
+    current_host="${current_host%%.*}"
     while IFS= read -r -d '' path; do
         [[ "$(basename -- "$path")" == ".zcompdump-${current_host}-"* ]] && continue
         prune_remove "$path"
@@ -1286,15 +1442,22 @@ main() {
         shift
     fi
 
+    # npm has its own --help for `install`.
+    case "$command:${1:-}" in
+        install:*|i:*) ;;
+        *:-h|*:--help) command=help ;;
+    esac
+    [[ "$command" == help ]] || check_store_owner
+
     case "$command" in
         enforce)    do_enforce "$@" ;;
         link)       do_link "$@" ;;
         install|i)  do_install "$@" ;;
         venv)       do_venv "$@" ;;
-        status|s)   do_status ;;
+        status|s)   do_status "$@" ;;
         scan)       do_scan "$@" ;;
         fix|repair) do_fix "$@" ;;
-        clean)      do_clean ;;
+        clean)      do_clean "$@" ;;
         prune)      do_prune "$@" ;;
         help|--help|-h) show_help ;;
         *)

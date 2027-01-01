@@ -29,10 +29,12 @@ Run each step as a dry run first. Show the user what will go. Then apply.
 2. **Offload dependencies.** Run `nodetmp enforce --dry-run`, then
    `nodetmp enforce`. `enforce` skips hidden directories except `.worktrees/`.
    For a worktree elsewhere, run `nodetmp enforce <worktree-path>` right after
-   you create it, before `npmi` / `composer install`. Do not use plain
-   `npm install` or `npm ci`: npm replaces the link with a real directory in
-   home. Use `nodetmp install [npm options]` (`npmi`). If it already happened,
-   run `nodetmp link`.
+   you create it, before `npmi` / `composer install`. Where `nodetmp status` shows
+   links instead of mounts, do not use plain `npm install` or `npm ci`: npm
+   replaces the link with a real directory in the persistent home. Use
+   `nodetmp install [npm options]` (`npmi`). If it already happened, run
+   `nodetmp link`. Ignored build output and `logs` directories are offloaded
+   too, so they do not survive a VM reset.
 3. **Prune.** Run `nodetmp prune --dry-run`, then `nodetmp prune`. The prune
    removes superseded Codex releases and old Claude Code versions (it keeps
    the target of `~/.local/bin/claude`), offloads real dependency dirs and

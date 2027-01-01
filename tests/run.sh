@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # Runs the syntax checks, then every test file in parallel. Each test uses its
-# own temporary home; nothing touches the real one, Docker, or the network.
+# own temporary home; nothing touches the real one, Docker, or the network. The
+# mount test needs passwordless sudo and mounts only inside its own directory.
 
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 bash -n install.sh
-for file in bin/nodetmp bin/shellsync claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment tests/*.sh; do
+for file in bin/nodetmp bin/shellsync claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment \
+    dotfiles/nodetmp-auto.sh lib/*.sh scripts/*.sh tests/*.sh; do
     bash -n "$file"
 done
 sh -n dotfiles/dependency-cache-env.sh
 if command -v zsh >/dev/null 2>&1; then
     zsh -n dotfiles/.zshrc
     zsh -n dotfiles/.p10k.zsh
+    zsh -n dotfiles/nodetmp-auto.sh
 fi
 
 logs="$(mktemp -d)"

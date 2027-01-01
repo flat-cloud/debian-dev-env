@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep reproducible project dependencies on ephemeral storage in Cloud Shell.
+# Keep reproducible project dependencies and build outputs on ephemeral storage.
 
 set -Eeuo pipefail
 
@@ -9,6 +9,41 @@ readonly LEGACY_STORE_ROOT="${TMPDIR:-/tmp}/dev_tmp_store"
 readonly SCAN_DEPTH="${NODETMP_SCAN_DEPTH:-8}"
 DRY_RUN=false
 FIX_INSTALL=true
+TOLERATE_UNMANAGED=false
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+LIB_DIR="$SCRIPT_DIR/../lib"
+[[ -f "$LIB_DIR/nodetmp-mounts.sh" ]] || LIB_DIR="$SCRIPT_DIR/../lib/cloudshell-env"
+source "$LIB_DIR/nodetmp-mounts.sh"
+source "$LIB_DIR/nodetmp-runtime.sh"
+
+# Dependency directories. Each belongs to a manifest: see project_supports_target.
+readonly -a DEPENDENCY_NAMES=(
+    node_modules vendor .venv target .next .gradle .terraform _build deps .dart_tool .build
+)
+# Build and test output. Touched only where Git ignores it.
+readonly -a OUTPUT_NAMES=(
+    dist build bin obj out .nuxt .output .svelte-kit .astro .turbo .parcel-cache .vite
+    .serverless .aws-sam cdk.out storybook-static coverage playwright-report test-results logs
+)
+readonly -a MANIFEST_NAMES=(
+    package.json composer.json pyproject.toml requirements.txt Pipfile uv.lock Cargo.toml pom.xml
+    build.gradle build.gradle.kts settings.gradle settings.gradle.kts Gemfile go.mod mix.exs
+    pubspec.yaml Package.swift CMakeLists.txt deno.json deno.jsonc .nodetmp.json
+    next.config.js next.config.mjs next.config.ts '*.tf' '*.csproj' '*.fsproj' '*.vbproj' '*.sln'
+)
+
+# any_name <array> <name>...: fill the array with a find expression for the names.
+any_name() {
+    local -n expression="$1"
+    local name
+    shift
+    expression=(-false)
+    for name in "$@"; do
+        expression+=(-o -name "$name")
+    done
+}
+any_name IS_ARTIFACT "${DEPENDENCY_NAMES[@]}" "${OUTPUT_NAMES[@]}"
+any_name IS_MANIFEST "${MANIFEST_NAMES[@]}"
 
 # Known package-manager and browser caches: "<persistent path>|<store name>".
 readonly -a CACHE_SPECS=(
@@ -26,6 +61,21 @@ readonly -a CACHE_SPECS=(
     "$HOME/.cache/cloud-code|cloud-code"
     "$HOME/.cache/go-build|go-build"
     "$HOME/gopath/pkg|gopath-pkg"
+    "$HOME/go/pkg/mod|go-mod"
+    "$HOME/.gradle/caches|gradle-caches"
+    "$HOME/.gradle/wrapper/dists|gradle-wrapper-dists"
+    "$HOME/.m2/repository|maven-repository"
+    "$HOME/.nuget/packages|nuget-packages"
+    "$HOME/.cargo/registry|cargo-registry"
+    "$HOME/.cargo/git|cargo-git"
+    "$HOME/.cache/bundle|bundle-cache"
+    "$HOME/.cache/deno|deno"
+    "$HOME/.pub-cache|dart-pub"
+    "$HOME/.cache/pypoetry|poetry"
+    "$HOME/.cache/pdm|pdm"
+    "$HOME/.terraform.d/plugin-cache|terraform-plugin-cache"
+    "$HOME/.cache/ccache|ccache"
+    "$HOME/.docker/buildx|docker-buildx"
 )
 
 # Hidden directories whose immediate children are tool plugins with their own
@@ -41,25 +91,41 @@ show_help() {
 Usage: nodetmp [command] [options]
 
 Commands:
-  enforce [path]    Recursively offload dependencies, repair links, cache, and prune
-  link [path]       Offload dependencies for one project (--dry-run to preview)
-  install, i        Ensure /tmp symlinks exist, then run `npm install` with the
-                    given options. Use this instead of plain npm, which replaces
-                    the link with a real directory on persistent storage
+  enforce [path]    Recursively offload project artifacts, repair links, cache, and prune
+  link [path]       Offload dependencies and ignored build outputs for one project
+                    (--dry-run to preview)
+  adopt [path]      Explicitly adopt owned /tmp dependency links, preserving originals
+  install, i        Prepare ephemeral paths, then run `npm install` with the given
+                    options. With the symlink backend, use this instead of plain
+                    npm, which replaces the link with a real directory
   venv              Ensure /tmp .venv exists, then create a virtualenv
   status, s [path]  Check dependency status for one project
   scan [path]       Audit dependency locations without changing them
   fix, repair       Re-create missing /tmp targets for managed links and caches
   clean [path]      Remove managed symlinks and temp data for one project
   prune [path]      Prune Docker data, dependencies, caches, ignored builds, and old binaries
+  auto [path]       Quickly enforce the current project and manifest-bearing parents
+  prepare [path]    Restore locked dependencies and verify service readiness
+  run [path] -- cmd Prepare the project, then exec a service with its environment
+  doctor [path]     Check mounts, permissions, required files, and configured checks
+  compose [args]    Prepare host mounts/recipe before running Docker Compose
   help              Display this help message (also: nodetmp COMMAND --help)
 
-Supported project directories:
+Supported dependency directories:
   node_modules      package.json
   vendor            composer.json
   .venv             pyproject.toml, requirements.txt, Pipfile, or uv.lock
-  target            Cargo.toml
+  target            Cargo.toml or pom.xml
   .next             next.config.js, next.config.mjs, next.config.ts
+  .gradle           Gradle build/settings files
+  .terraform        Terraform *.tf files
+  _build, deps      Elixir mix.exs
+  .dart_tool        Dart/Flutter pubspec.yaml
+  .build            Swift Package.swift
+
+Ignored build/test directories (only when Git confirms they are disposable):
+  dist, build, bin, obj, out, framework/deployment caches, coverage,
+  test reports, and logs
 
 Options for enforce:
   --dry-run         Show what would change
@@ -71,7 +137,7 @@ Options for fix:
 Options for prune:
   --dry-run         Show filesystem changes; Docker reports usage only
   --no-docker       Do not prune unused Docker images and build cache
-  --no-deps         Do not offload dependencies or remove orphaned temp stores
+  --no-deps         Do not offload project artifacts or remove orphaned temp stores
   --no-binaries     Do not prune superseded Codex/Claude Code releases or NVM cache
   --transcripts     Also delete large Claude Code session transcripts, including
                     their subagents. This cannot be undone, and those sessions
@@ -83,6 +149,7 @@ Options for prune:
 Environment:
   NODETMP_STORE_DIR Override the temp storage root (default: /tmp/dev_tmp_store/$UID)
   NODETMP_SCAN_DEPTH Maximum recursive scan depth (default: 8)
+  NODETMP_BACKEND   auto (bind mounts when root access allows them), bind, or symlink
   NODETMP_TRANSCRIPT_MIN_MB Smallest session --transcripts deletes (default: 10)
   NODETMP_REPORT_PERCENT Disk use at which prune lists what is left (default: 80)
   NODETMP_REPORT_MIN_MB Smallest folder in that list (default: 50)
@@ -115,7 +182,7 @@ run_isolated() {
 
 canonical_directory() {
     local directory="$1"
-    [[ -d "$directory" ]] || fail "directory does not exist: $directory"
+    [[ -d "$directory" ]] || { fail "directory does not exist: $directory"; return 1; }
     (cd -- "$directory" && pwd -P)
 }
 
@@ -152,6 +219,14 @@ ensure_project_store() {
     fi
 }
 
+# Hold a lock on one project until the calling subshell ends.
+lock_project() {
+    local descriptor
+    mkdir -p -- "$STORE_ROOT/.locks" || return
+    exec {descriptor}>"$STORE_ROOT/.locks/$(project_hash "$1").$2" || return
+    flock -x "$descriptor"
+}
+
 # /tmp is shared, and the code in the store gets executed. Refuse a store that
 # another user prepared.
 check_store_owner() {
@@ -171,37 +246,106 @@ mirror_project() {
 
     for entry in "$project_path"/*; do
         case "${entry##*/}" in
-            node_modules|vendor|target|'*') ;;
-            *) entries+=("$entry") ;;
+            node_modules|vendor|target|'*') continue ;;
         esac
+        # Other offloaded directories are already in the store themselves.
+        [[ -d "$store/${entry##*/}" && ! -L "$store/${entry##*/}" ]] && continue
+        [[ -L "$entry" ]] && is_managed_target "$(readlink -- "$entry")" && continue
+        entries+=("$entry")
     done
     [[ "${#entries[@]}" -eq 0 ]] || ln -sfn -t "$store" -- "${entries[@]}"
 }
 
+directory_has_any_file() {
+    local directory="$1"
+    shift
+    local filename
+
+    for filename in "$@"; do
+        [[ -f "$directory/$filename" ]] && return 0
+    done
+    return 1
+}
+
+directory_has_glob() {
+    local directory="$1"
+    local pattern="$2"
+
+    compgen -G "$directory/$pattern" >/dev/null 2>&1
+}
+
+is_gradle_project() {
+    directory_has_any_file "$1" build.gradle build.gradle.kts settings.gradle settings.gradle.kts
+}
+
+is_dotnet_project() {
+    local directory="$1"
+    directory_has_glob "$directory" '*.csproj' || directory_has_glob "$directory" '*.fsproj' || \
+        directory_has_glob "$directory" '*.vbproj' || directory_has_glob "$directory" '*.sln'
+}
+
+is_terraform_project() {
+    directory_has_glob "$1" '*.tf'
+}
+
+has_project_manifest() {
+    local pattern
+    for pattern in "${MANIFEST_NAMES[@]}"; do
+        directory_has_glob "$1" "$pattern" && return 0
+    done
+    return 1
+}
+
+append_ignored_build_targets() {
+    local project_path="$1"
+    shift
+    local output_name
+    local output_path
+    local link_target
+    declare -A added_outputs=()
+
+    # Preserve managed links even when the current branch changes ignore rules.
+    for output_name in "$@"; do
+        output_path="$project_path/$output_name"
+        if [[ -L "$output_path" ]]; then
+            link_target="$(readlink -- "$output_path")"
+            if is_managed_target "$link_target"; then
+                PROJECT_TARGETS+=("$output_name")
+                added_outputs["$output_name"]=1
+            fi
+        elif is_project_mount "$project_path" "$output_name"; then
+            PROJECT_TARGETS+=("$output_name")
+            added_outputs["$output_name"]=1
+        fi
+    done
+
+    while IFS= read -r -d '' output_name; do
+        output_name="${output_name%/}"
+        [[ -z "${added_outputs[$output_name]+present}" ]] || continue
+        PROJECT_TARGETS+=("$output_name")
+        added_outputs["$output_name"]=1
+    done < <(
+        printf '%s\0' "$@" "${@/%//}" | git -C "$project_path" check-ignore -z --stdin 2>/dev/null || true
+    )
+}
+
+# A real directory needs its manifest before it counts as a dependency: vendor,
+# target and deps are also common names for source directories.
 get_project_targets() {
     local project_path="$1"
+    local name
     PROJECT_TARGETS=()
 
-    if [[ -f "$project_path/package.json" || -e "$project_path/node_modules" || -L "$project_path/node_modules" ]]; then
-        PROJECT_TARGETS+=(node_modules)
-    fi
-    # vendor and target are also common names for source directories, so a real
-    # directory needs its manifest before it counts as a dependency.
-    if [[ -f "$project_path/composer.json" || -L "$project_path/vendor" ]]; then
-        PROJECT_TARGETS+=(vendor)
-    fi
-    if [[ -f "$project_path/pyproject.toml" || -f "$project_path/requirements.txt" || \
-          -f "$project_path/Pipfile" || -f "$project_path/uv.lock" || \
-          -e "$project_path/.venv" || -L "$project_path/.venv" ]]; then
-        PROJECT_TARGETS+=(.venv)
-    fi
-    if [[ -f "$project_path/Cargo.toml" || -L "$project_path/target" ]]; then
-        PROJECT_TARGETS+=(target)
-    fi
-    if [[ -f "$project_path/next.config.js" || -f "$project_path/next.config.mjs" || \
-          -f "$project_path/next.config.ts" || -e "$project_path/.next" || -L "$project_path/.next" ]]; then
-        PROJECT_TARGETS+=(.next)
-    fi
+    for name in "${DEPENDENCY_NAMES[@]}"; do
+        if project_supports_target "$project_path" "$name" || [[ -L "$project_path/$name" ]] || \
+            is_project_mount "$project_path" "$name"; then
+            PROJECT_TARGETS+=("$name")
+        elif [[ "$name" =~ ^(node_modules|\.venv|\.next)$ && -d "$project_path/$name" ]]; then
+            PROJECT_TARGETS+=("$name")
+        fi
+    done
+    append_ignored_build_targets "$project_path" "${OUTPUT_NAMES[@]}"
+    append_config_targets "$project_path"
 }
 
 is_managed_target() {
@@ -222,22 +366,55 @@ is_legacy_ephemeral_target() {
 
     case "$target" in
         "$tmp_root"/node_modules_store/*|"$tmp_root"/*-dependencies/*|"$tmp_root"/*_dependencies/*) return 0 ;;
+        # Whatever a broken link into /tmp pointed at is gone.
+        "$tmp_root"/*) [[ ! -e "$target" ]] ;;
         *) return 1 ;;
     esac
 }
 
-# Go's module cache contains read-only directories, which defeat plain rm -rf.
+# Build directories are offloaded only when the owning repository explicitly
+# ignores them. A managed link remains supported if a later branch changes its
+# ignore rules, so it can still be repaired or cleaned safely.
+is_ignored_build_target() {
+    local project_path="$1"
+    local target_name="$2"
+    local target_path="$project_path/$target_name"
+    local link_target
+
+    is_project_mount "$project_path" "$target_name" && return 0
+
+    if [[ -L "$target_path" ]]; then
+        link_target="$(readlink -- "$target_path")"
+        is_managed_target "$link_target" && return 0
+    fi
+
+    git -C "$project_path" check-ignore -- "$target_name" "$target_name/" >/dev/null 2>&1
+}
+
+# Never follow a mount. Go's module cache has read-only directories, and
+# containers leave root-owned files in mounted build directories.
 remove_tree() {
-    rm -rf -- "$1" 2>/dev/null && return 0
-    [[ -L "$1" ]] || chmod -R u+rwX -- "$1" 2>/dev/null || true
-    rm -rf -- "$1"
+    local target="${1:?}"
+
+    [[ -e "$target" || -L "$target" ]] || return 0
+    if [[ ! -L "$target" ]] && contains_mount "$target"; then
+        fail "refusing to remove a mounted directory tree: $target"
+        return 1
+    fi
+    rm -rf -- "${target:?}" 2>/dev/null && return 0
+    [[ -L "$target" ]] || chmod -R u+rwX -- "$target" 2>/dev/null || true
+    rm -rf -- "${target:?}" 2>/dev/null && return 0
+    if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+        sudo -n rm -rf -- "${target:?}"
+        return
+    fi
+    fail "could not remove $target; it contains files of another user and passwordless sudo is unavailable"
 }
 
 has_tracked_files() {
-    local project_path="$1"
-    local target_name="$2"
-    [[ -d "$project_path/$target_name" && ! -L "$project_path/$target_name" ]] || return 1
-    [[ -n "$(git -C "$project_path" ls-files -- "$target_name" 2>/dev/null)" ]]
+    local tracked
+    [[ -d "$1/$2" && ! -L "$1/$2" ]] || return 1
+    IFS= read -r -d '' tracked < <(git -C "$1" ls-files -z -- "$2" 2>/dev/null)
 }
 
 copy_then_remove() {
@@ -245,20 +422,22 @@ copy_then_remove() {
     local destination="$2"
     local staging="${destination}.incoming.$$"
 
+    contains_mount "$source" && { fail "cannot copy a mounted source: $source"; return 1; }
+    contains_mount "$destination" && { fail "cannot replace a mounted destination: $destination"; return 1; }
     echo "📦 Moving $source to $destination..."
 
     # Copy first so a failed cross-filesystem transfer leaves the source intact.
     # Stage on the destination filesystem so stale temp contents cannot be merged.
-    remove_tree "$staging"
-    mkdir -p -- "$staging"
+    remove_tree "$staging" || return
+    mkdir -p -- "$staging" || return
     if ! cp -a -- "$source/." "$staging/"; then
         remove_tree "$staging"
         fail "could not copy $source; the original directory was left untouched"
         return 1
     fi
 
-    remove_tree "$destination"
-    mv -- "$staging" "$destination"
+    remove_tree "$destination" || return
+    mv -- "$staging" "$destination" || return
     remove_tree "$source"
 }
 
@@ -280,6 +459,21 @@ link_directory() {
     local destination="$2"
     local current_target
 
+    # A link that mirror_project left here would lead back to the source.
+    [[ ! -L "$destination" || "$DRY_RUN" == true ]] || rm -f -- "${destination:?}"
+    if is_bound_to "$source" "$destination" || is_store_mount "$source"; then
+        echo "✅ Already mounted: $source"
+        return 0
+    fi
+    if [[ "$STORAGE_BACKEND" == bind ]]; then
+        bind_directory "$source" "$destination"
+        return
+    fi
+    if is_mount "$source"; then
+        fail "refusing to replace an unmanaged mount: $source"
+        return 2
+    fi
+
     if [[ -L "$source" ]]; then
         current_target="$(readlink -- "$source")"
         if [[ "$current_target" == "$destination" && -d "$destination" ]]; then
@@ -289,9 +483,11 @@ link_directory() {
         if ! is_managed_target "$current_target"; then
             if ! is_legacy_ephemeral_target "$current_target"; then
                 fail "refusing to replace unmanaged symlink: $source -> $current_target"
+                return 2
             fi
             if [[ -e "$current_target" && ! -d "$current_target" ]]; then
                 fail "refusing to migrate non-directory legacy target: $current_target"
+                return 1
             fi
             if [[ "$DRY_RUN" == true ]]; then
                 if [[ -d "$current_target" ]]; then
@@ -303,7 +499,7 @@ link_directory() {
             fi
             if [[ -d "$current_target" ]]; then
                 echo "🔄 Migrating legacy ephemeral target: $current_target"
-                copy_then_remove "$current_target" "$destination"
+                copy_then_remove "$current_target" "$destination" || return
             else
                 echo "🔧 Adopting broken legacy link: $source -> $destination"
             fi
@@ -315,20 +511,20 @@ link_directory() {
             fi
             echo "🔄 Project moved; keeping its dependencies: $current_target"
             mkdir -p -- "$(dirname -- "$destination")"
-            mv -- "$current_target" "$destination"
+            mv -- "$current_target" "$destination" || return
         fi
         if [[ "$DRY_RUN" == true ]]; then
             echo "[dry-run] Would recreate $source -> $destination"
             return 0
         fi
-        rm -f -- "$source"
+        rm -f -- "${source:?}" || return
     elif [[ -e "$source" ]]; then
-        [[ -d "$source" ]] || fail "refusing to replace non-directory: $source"
+        [[ -d "$source" ]] || { fail "refusing to replace non-directory: $source"; return 1; }
         if [[ "$DRY_RUN" == true ]]; then
             echo "[dry-run] Would move $source to $destination and create a symlink"
             return 0
         fi
-        copy_then_remove "$source" "$destination"
+        copy_then_remove "$source" "$destination" || return
     fi
 
     if [[ "$DRY_RUN" == true ]]; then
@@ -336,8 +532,8 @@ link_directory() {
         return 0
     fi
 
-    mkdir -p -- "$(dirname -- "$destination")" "$destination" "$(dirname -- "$source")"
-    ln -s -- "$destination" "$source"
+    mkdir -p -- "$(dirname -- "$destination")" "$destination" "$(dirname -- "$source")" || return
+    ln -s -- "$destination" "$source" || return
     echo "✅ Linked: $source -> $destination"
 }
 
@@ -350,11 +546,12 @@ link_target() {
         echo "⚠️  Skipping $project_path/$target_name: it contains Git-tracked files" >&2
         return 0
     fi
-    link_directory "$project_path/$target_name" "$store/$target_name"
-    [[ "$DRY_RUN" == true ]] || mirror_project "$project_path" "$store"
+    link_directory "$project_path/$target_name" "$store/$target_name" || return
+    # A mounted directory keeps its original path, so ".." already works there.
+    [[ "$DRY_RUN" == true || "$STORAGE_BACKEND" == bind ]] || mirror_project "$project_path" "$store"
 }
 
-do_link() {
+do_link() (
     local requested_path="$PWD"
     local project_path
     local project_name
@@ -385,17 +582,22 @@ do_link() {
         return 0
     fi
 
-    echo "🔗 Offloading project targets for $project_name to ephemeral storage..."
+    echo "🔗 Offloading project artifacts for $project_name to ephemeral storage..."
     if [[ "$DRY_RUN" == false ]]; then
+        lock_project "$project_path" mount
         ensure_project_store "$store" "$project_path"
     fi
 
     for target_name in "${PROJECT_TARGETS[@]}"; do
         run_isolated link_target "$project_path" "$target_name" "$store"
-        [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
+        if [[ "$ISOLATED_STATUS" -eq 2 && "$TOLERATE_UNMANAGED" == true ]]; then
+            echo "⚠️  Leaving externally managed target unchanged: $project_path/$target_name" >&2
+        elif [[ "$ISOLATED_STATUS" -ne 0 ]]; then
+            failed=$((failed + 1))
+        fi
     done
     [[ "$failed" -eq 0 ]] || fail "$failed target(s) in $project_path could not be offloaded"
-}
+)
 
 # Print every tool plugin that declares a Python environment, NUL separated.
 tool_venv_projects() {
@@ -410,10 +612,13 @@ tool_venv_projects() {
     done
 }
 
-# Move one plugin's real .venv to temp storage. Only .venv is touched.
+# Move one plugin's real .venv to temp storage. Only .venv is touched. It is
+# always a symlink: after a reboot a mount point would be an empty directory,
+# which the plugin's launcher takes for a finished environment.
 offload_tool_venv() {
     local project_path="$1"
     local store
+    local STORAGE_BACKEND=symlink
 
     store="$(get_project_tmp_store "$(canonical_directory "$project_path")")"
     if [[ "$DRY_RUN" == false ]]; then
@@ -422,16 +627,19 @@ offload_tool_venv() {
     link_target "$project_path" .venv "$store"
 }
 
-do_caches() {
+do_caches() (
     local source
     local project_path
     local cache_name
     local failed=0
 
+    [[ "$DRY_RUN" == true ]] || lock_project "$STORE_ROOT/cache" mount
     echo "🗃️  Offloading existing package and browser caches..."
     for spec in "${CACHE_SPECS[@]}"; do
         source="${spec%%|*}"
         cache_name="${spec##*|}"
+        # Do not create folders for tools that are not in use.
+        [[ -d "$(dirname -- "$source")" ]] || continue
         run_isolated link_directory "$source" "$STORE_ROOT/cache/$cache_name"
         [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
     done
@@ -441,7 +649,7 @@ do_caches() {
         [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
     done < <(tool_venv_projects)
     [[ "$failed" -eq 0 ]] || fail "$failed cache(s) could not be offloaded"
-}
+)
 
 do_enforce() {
     local requested_path="$HOME"
@@ -464,7 +672,7 @@ do_enforce() {
     done
 
     search_path="$(canonical_directory "$requested_path")"
-    echo "🛡️  Enforcing ephemeral dependencies under $search_path..."
+    echo "🛡️  Enforcing ephemeral project artifacts under $search_path..."
 
     while IFS= read -r -d '' manifest; do
         project_path="$(dirname -- "$manifest")"
@@ -472,19 +680,14 @@ do_enforce() {
             continue
         fi
         seen_projects["$project_path"]=1
-        run_isolated do_link "$project_path"
+        TOLERATE_UNMANAGED=true run_isolated do_link "$project_path"
         [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
         count=$((count + 1))
     done < <(
         find "$search_path" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
-            \( -type d \( -name '.*' ! -name .worktrees -o -name node_modules -o -name vendor -o \
-                -name .venv -o -name target -o -name gopath \) -prune \) -o \
-            \( -type f \( -name package.json -o -name composer.json -o -name pyproject.toml -o \
-                -name requirements.txt -o -name Pipfile -o -name uv.lock -o -name Cargo.toml -o \
-                -name next.config.js -o -name next.config.mjs -o -name next.config.ts \) \
-                -print0 \) -o \
-            \( -type l \( -name node_modules -o -name vendor -o -name .venv -o \
-                -name target -o -name .next \) -print0 \) 2>/dev/null
+            \( -type d \( -name '.*' ! -name .worktrees -o -name gopath -o "${IS_ARTIFACT[@]}" \) -prune \) -o \
+            \( -type f \( "${IS_MANIFEST[@]}" \) -print0 \) -o \
+            \( -type l \( "${IS_ARTIFACT[@]}" \) -print0 \) 2>/dev/null
     )
 
     if [[ "$include_caches" == true && "$search_path" == "$HOME" ]]; then
@@ -492,7 +695,7 @@ do_enforce() {
         [[ "$ISOLATED_STATUS" -eq 0 ]] || failed=$((failed + 1))
         # Enforcement already handled dependencies. Keep automatic boot/install
         # enforcement from unexpectedly pruning the machine-wide Docker daemon.
-        do_prune "$HOME" --no-docker --no-deps --no-report
+        ENFORCING=true do_prune "$HOME" --no-docker --no-deps --no-report
     fi
 
     if [[ "$DRY_RUN" == true ]]; then
@@ -545,16 +748,13 @@ do_install() {
 }
 
 do_venv() {
-    local store
-
     do_link "$PWD"
     [[ -f requirements.txt || -f pyproject.toml || -e .venv || -L .venv ]] || \
         fail "Python project not detected in $PWD"
 
-    store="$(get_project_tmp_store "$(pwd -P)")"
-    if [[ ! -f "$store/.venv/bin/activate" ]]; then
-        echo "🐍 Creating Python virtualenv in $store/.venv..."
-        python3 -m venv "$store/.venv"
+    if [[ ! -f "$PWD/.venv/bin/activate" ]]; then
+        echo "🐍 Creating Python virtualenv at $PWD/.venv..."
+        python3 -m venv "$PWD/.venv"
     fi
     echo "✅ Python .venv ready at $PWD/.venv"
     echo "👉 Activate with: source .venv/bin/activate"
@@ -566,7 +766,10 @@ print_target_status() {
     local link_destination
     local size
 
-    if [[ -L "$target_path" ]]; then
+    if is_mount "$target_path"; then
+        size="$(du -sh -- "$target_path" 2>/dev/null | cut -f1)"
+        echo "  [$target_name] Mounted at original path ($size; $(findmnt -n -o FSTYPE --mountpoint "$target_path"))"
+    elif [[ -L "$target_path" ]]; then
         link_destination="$(readlink -- "$target_path")"
         if [[ -d "$link_destination" ]]; then
             size="$(du -sh -- "$link_destination" 2>/dev/null | cut -f1)"
@@ -611,31 +814,19 @@ node_package_manager() {
     fi
 }
 
-restore_managed_link() {
-    local link_path="$1"
-    local old_target="$2"
-    local project_path
-    local target_name
+# Recreate one target and, unless --no-install is given, its contents.
+restore_target() (
+    local project_path="$1"
+    local target_name="$2"
+    local target_path="$project_path/$target_name"
     local store
-    local new_target
     local manager
 
-    project_path="$(dirname -- "$link_path")"
-    target_name="$(basename -- "$link_path")"
     store="$(get_project_tmp_store "$(canonical_directory "$project_path")")"
-    new_target="$store/$target_name"
-
-    if ! is_managed_target "$old_target"; then
-        echo "⚠️  Skipping unmanaged broken symlink: $link_path -> $old_target" >&2
-        return 2
-    fi
-
+    lock_project "$(canonical_directory "$project_path")" mount
     ensure_project_store "$store" "$project_path"
-    mkdir -p -- "$new_target"
-    rm -f -- "$link_path"
-    ln -s -- "$new_target" "$link_path"
-    mirror_project "$project_path" "$store"
-    echo "🔧 Restored: $link_path -> $new_target"
+    link_target "$project_path" "$target_name" "$store" >/dev/null
+    echo "🔧 Restored: $target_path"
 
     [[ "$FIX_INSTALL" == true ]] || return 0
     if [[ "$target_name" == node_modules && -f "$project_path/package.json" ]]; then
@@ -647,11 +838,25 @@ restore_managed_link() {
         (cd -- "$project_path" && composer install --no-interaction)
     elif [[ "$target_name" == .venv && ( -f "$project_path/requirements.txt" || -f "$project_path/pyproject.toml" ) ]]; then
         echo "🐍 Re-creating Python venv in $project_path..."
-        python3 -m venv "$new_target"
+        python3 -m venv "$target_path"
         if [[ -f "$project_path/requirements.txt" ]]; then
-            "$new_target/bin/pip" install -r "$project_path/requirements.txt"
+            "$target_path/bin/pip" install -r "$project_path/requirements.txt"
         fi
     fi
+)
+
+restore_managed_link() {
+    if ! is_managed_target "$2"; then
+        echo "⚠️  Skipping unmanaged broken symlink: $1 -> $2" >&2
+        return 2
+    fi
+    restore_target "$(dirname -- "$1")" "$(basename -- "$1")"
+}
+
+# After a reboot, a mounted directory is an empty directory on the home disk.
+is_unmounted_target() {
+    [[ "$STORAGE_BACKEND" == bind && -d "$1" && ! -L "$1" ]] && ! is_mount "$1" && \
+        [[ -z "$(find "$1" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]
 }
 
 # Recreate a plugin's wiped .venv as an empty but valid virtualenv. A dangling
@@ -702,13 +907,40 @@ do_fix() {
         esac
     done < <(find "$search_path" -mindepth 1 -maxdepth "$SCAN_DEPTH" \
         \( -type d \( -name '.*' ! -name .worktrees -o -name gopath \) -prune \) -o \
-        \( -name node_modules -o -name vendor -o -name .venv -o -name target -o -name .next \) \
-        -type l -print0 2>/dev/null)
+        \( "${IS_ARTIFACT[@]}" \) -type l -print0 2>/dev/null)
+
+    while IFS= read -r -d '' link_path; do
+        if [[ "$(basename -- "$link_path")" == .nodetmp.json ]]; then
+            # Its custom targets have names that only the project knows.
+            [[ "$STORAGE_BACKEND" != bind ]] || run_isolated do_link "$(dirname -- "$link_path")" >/dev/null
+            continue
+        fi
+        is_unmounted_target "$link_path" && \
+            project_supports_target "$(dirname -- "$link_path")" "$(basename -- "$link_path")" || continue
+        run_isolated restore_target "$(dirname -- "$link_path")" "$(basename -- "$link_path")"
+        if [[ "$ISOLATED_STATUS" -eq 0 ]]; then
+            count=$((count + 1))
+        else
+            failed=$((failed + 1))
+        fi
+    done < <(find "$search_path" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
+        \( -type d \( "${IS_ARTIFACT[@]}" \) -print0 -prune \) -o \
+        \( -type d \( -name '.*' ! -name .worktrees -o -name gopath \) -prune \) -o \
+        \( -type f -name .nodetmp.json -print0 \) 2>/dev/null)
 
     # Cache links live in hidden directories that the project scan skips.
     if [[ "$search_path" == "$HOME" ]]; then
         for spec in "${CACHE_SPECS[@]}"; do
             link_path="${spec%%|*}"
+            if is_unmounted_target "$link_path"; then
+                run_isolated link_directory "$link_path" "$STORE_ROOT/cache/${spec##*|}"
+                if [[ "$ISOLATED_STATUS" -eq 0 ]]; then
+                    count=$((count + 1))
+                else
+                    failed=$((failed + 1))
+                fi
+                continue
+            fi
             [[ -L "$link_path" && ! -e "$link_path" ]] || continue
             target="$(readlink -- "$link_path")"
             is_managed_target "$target" || continue
@@ -744,7 +976,10 @@ do_scan() {
     echo "--------------------------------------------------------------------------------"
 
     while IFS= read -r -d '' target_path; do
-        if [[ -L "$target_path" ]]; then
+        if is_mount "$target_path"; then
+            size="$(du -sh -- "$target_path" 2>/dev/null | cut -f1)"
+            echo " [MOUNT]    $target_path ($size at original path)"
+        elif [[ -L "$target_path" ]]; then
             target="$(readlink -- "$target_path")"
             if [[ -d "$target" ]]; then
                 size="$(du -sh -- "$target" 2>/dev/null | cut -f1)"
@@ -752,23 +987,26 @@ do_scan() {
             else
                 echo " [BROKEN]  $target_path -> $target (missing)"
             fi
+        elif [[ " ${OUTPUT_NAMES[*]} " == *" $(basename -- "$target_path") "* ]] && \
+            ! project_supports_target "$(dirname -- "$target_path")" "$(basename -- "$target_path")"; then
+            continue # Source or release files, not disposable output.
+        elif is_unmounted_target "$target_path"; then
+            echo " [BROKEN]  $target_path (not mounted)"
         else
             size="$(du -sh -- "$target_path" 2>/dev/null | cut -f1)"
             echo " [REAL]     $target_path ($size on persistent storage)"
         fi
     done < <(
         find "$search_path" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
-            \( -type d \( -name '.*' ! -name .venv ! -name .worktrees -o -name gopath \) -prune \) -o \
-            \( -type d \( -name node_modules -o -name vendor -o -name .venv -o -name target -o -name .next \) \
-                -print0 -prune \) -o \
-            \( -type l \( -name node_modules -o -name vendor -o -name .venv -o -name target -o -name .next \) \
-                -print0 \) 2>/dev/null
+            \( -type d \( "${IS_ARTIFACT[@]}" \) -print0 -prune \) -o \
+            \( -type d \( -name '.*' ! -name .worktrees -o -name gopath \) -prune \) -o \
+            \( -type l \( "${IS_ARTIFACT[@]}" \) -print0 \) 2>/dev/null
     )
 
     echo "--------------------------------------------------------------------------------"
 }
 
-do_clean() {
+do_clean() (
     local project_path
     local store
     local target_name
@@ -778,11 +1016,17 @@ do_clean() {
     [[ "${1:-}" != -* ]] || fail "unknown clean option: $1"
     project_path="$(canonical_directory "${1:-$PWD}")"
     store="$(get_project_tmp_store "$project_path")"
+    lock_project "$project_path" prepare
+    lock_project "$project_path" mount
     get_project_targets "$project_path"
 
     for target_name in "${PROJECT_TARGETS[@]}"; do
         link_path="$project_path/$target_name"
-        if [[ -L "$link_path" ]]; then
+        if is_bound_to "$link_path" "$store/$target_name"; then
+            mount_command umount -- "$link_path"
+            rmdir -- "$link_path"
+            echo "🧹 Unmounted managed $target_name"
+        elif [[ -L "$link_path" ]]; then
             link_destination="$(readlink -- "$link_path")"
             if is_managed_target "$link_destination"; then
                 rm -f -- "$link_path"
@@ -797,7 +1041,7 @@ do_clean() {
         remove_tree "$store"
         echo "🧹 Removed temp store: $store"
     fi
-}
+)
 
 project_supports_target() {
     local project_path="$1"
@@ -808,9 +1052,18 @@ project_supports_target() {
         vendor) [[ -f "$project_path/composer.json" ]] ;;
         .venv) [[ -f "$project_path/pyproject.toml" || -f "$project_path/requirements.txt" || \
             -f "$project_path/Pipfile" || -f "$project_path/uv.lock" ]] ;;
-        target) [[ -f "$project_path/Cargo.toml" ]] ;;
+        target) [[ -f "$project_path/Cargo.toml" || -f "$project_path/pom.xml" ]] ;;
         .next) [[ -f "$project_path/next.config.js" || -f "$project_path/next.config.mjs" || \
             -f "$project_path/next.config.ts" ]] ;;
+        .gradle) is_gradle_project "$project_path" ;;
+        .terraform) is_terraform_project "$project_path" ;;
+        _build|deps) [[ -f "$project_path/mix.exs" ]] ;;
+        .dart_tool) [[ -f "$project_path/pubspec.yaml" ]] ;;
+        .build) [[ -f "$project_path/Package.swift" ]] ;;
+        dist|build|bin|obj|out|.nuxt|.output|.svelte-kit|.astro|.turbo|.parcel-cache|.vite|\
+            .serverless|.aws-sam|cdk.out|storybook-static|coverage|playwright-report|test-results|logs)
+            is_ignored_build_target "$project_path" "$target_name"
+            ;;
         *) return 1 ;;
     esac
 }
@@ -907,6 +1160,19 @@ prune_remove() {
     prune_record remove "$label" "$kib"
 }
 
+offload_target() (
+    local project_path
+    local store
+
+    project_path="$(canonical_directory "$1")"
+    store="$(get_project_tmp_store "$project_path")"
+    if [[ "$DRY_RUN" == false ]]; then
+        lock_project "$project_path" mount
+        ensure_project_store "$store" "$project_path"
+    fi
+    link_target "$project_path" "$2" "$store"
+)
+
 prune_dependencies() {
     local search_root="$1"
     local target_path
@@ -926,6 +1192,7 @@ prune_dependencies() {
         project_path="$(dirname -- "$target_path")"
         target_name="$(basename -- "$target_path")"
         project_supports_target "$project_path" "$target_name" || continue
+        is_mount "$target_path" && continue
         if [[ ! -w "$project_path" ]]; then
             prune_warn "Skipping non-writable dependency: $(display_path "$target_path")"
             continue
@@ -935,16 +1202,15 @@ prune_dependencies() {
             continue
         fi
         kib="$(path_kib "$target_path")"
-        store="$(get_project_tmp_store "$(canonical_directory "$project_path")")"
-        if [[ "$DRY_RUN" == false ]]; then
-            ensure_project_store "$store" "$project_path"
+        run_isolated offload_target "$project_path" "$target_name" >/dev/null
+        if [[ "$ISOLATED_STATUS" -ne 0 ]]; then
+            prune_warn "Could not offload $(display_path "$target_path")"
+            continue
         fi
-        link_target "$project_path" "$target_name" "$store" >/dev/null
         prune_record offload "$(display_path "$target_path")" "$kib"
     done < <(
         find "$search_root" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
-            \( -type d \( -name node_modules -o -name vendor -o -name .venv -o \
-                -name target -o -name .next \) -print0 -prune \) -o \
+            \( -type d \( "${IS_ARTIFACT[@]}" \) -print0 -prune \) -o \
             \( -type d \( -name '.*' ! -name .worktrees -o -name gopath \) -prune \) 2>/dev/null
     )
 
@@ -953,6 +1219,7 @@ prune_dependencies() {
         for spec in "${CACHE_SPECS[@]}"; do
             target_path="${spec%%|*}"
             [[ -d "$target_path" && ! -L "$target_path" ]] || continue
+            is_mount "$target_path" && continue
             kib="$(path_kib "$target_path")"
             link_directory "$target_path" "$STORE_ROOT/cache/${spec##*|}" >/dev/null
             prune_record offload "$(display_path "$target_path")" "$kib"
@@ -982,10 +1249,8 @@ prune_dependencies() {
         esac
     done < <(
         find "$search_root" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
-            \( -type d \( -name .git -o -name node_modules -o -name vendor -o \
-                -name .venv -o -name target -o -name .next \) -prune \) -o \
-            \( -type l \( -name node_modules -o -name vendor -o -name .venv -o \
-                -name target -o -name .next \) -print0 \) 2>/dev/null
+            \( -type d \( -name .git -o "${IS_ARTIFACT[@]}" \) -prune \) -o \
+            \( -type l \( "${IS_ARTIFACT[@]}" \) -print0 \) 2>/dev/null
     )
 
     # Also protect the deterministic store for every existing project. This
@@ -996,40 +1261,40 @@ prune_dependencies() {
         referenced_stores["$store"]=1
     done < <(
         find "$search_root" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
-            \( -type d \( -name '.*' ! -name .worktrees -o -name node_modules -o -name vendor -o \
-                -name .venv -o -name target -o -name gopath \) -prune \) -o \
-            \( -type f \( -name package.json -o -name composer.json -o -name pyproject.toml -o \
-                -name requirements.txt -o -name Pipfile -o -name uv.lock -o -name Cargo.toml -o \
-                -name next.config.js -o -name next.config.mjs -o -name next.config.ts \) \
-                -print0 \) 2>/dev/null
+            \( -type d \( -name '.*' ! -name .worktrees -o -name gopath -o "${IS_ARTIFACT[@]}" \) -prune \) -o \
+            \( -type f \( "${IS_MANIFEST[@]}" \) -print0 \) 2>/dev/null
     )
 
     # The store is per-user but can serve several projects. Only a home-wide
     # prune has enough visibility to safely classify an immediate child orphan.
     if [[ "$search_root" == "$HOME" && -d "$STORE_ROOT" ]]; then
+        load_container_bind_sources
+        if [[ "$CONTAINER_REFERENCES_KNOWN" != true ]]; then
+            prune_warn "Keeping unreferenced stores: Docker could not say whether containers use them"
+            return 0
+        fi
         while IFS= read -r -d '' store; do
             local marker="$store/.nodetmp-project"
             local recorded_project
-            local recorded_target
-            [[ "$(basename -- "$store")" == cache ]] && continue
+            [[ "$(basename -- "$store")" == cache || "$(basename -- "$store")" == .* ]] && continue
             [[ -n "${referenced_stores[$store]+present}" ]] && continue
+            store_has_mounts "$store" && continue
             # Untagged stores may belong to projects outside the search root
             # and predate ownership markers. Preserve them conservatively.
             [[ -f "$marker" ]] || continue
             IFS= read -r recorded_project <"$marker" || recorded_project=""
-            if [[ -d "$recorded_project" ]]; then
-                for target_name in node_modules vendor .venv target .next; do
-                    link_path="$recorded_project/$target_name"
-                    [[ -L "$link_path" ]] || continue
-                    recorded_target="$(readlink -- "$link_path")"
-                    if [[ "$recorded_target" == "$store"/* ]]; then
-                        referenced_stores["$store"]=1
-                        break
-                    fi
-                done
+            [[ "$recorded_project" == /* && ! -d "$recorded_project" ]] || continue
+            container_references_project "$recorded_project" "$store" && continue
+            kib="$(path_kib "$store")"
+            if [[ "$DRY_RUN" == false ]]; then
+                run_isolated remove_orphan_store "$store" "$recorded_project"
+                [[ "$ISOLATED_STATUS" -ne 2 ]] || continue
+                if [[ "$ISOLATED_STATUS" -ne 0 ]]; then
+                    prune_warn "Could not remove $(basename -- "$store")"
+                    continue
+                fi
             fi
-            [[ -n "${referenced_stores[$store]+present}" ]] && continue
-            prune_remove "$store" "orphaned store $(basename -- "$store")"
+            prune_record remove "orphaned store $(basename -- "$store")" "$kib"
         done < <(find "$STORE_ROOT" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
     fi
 }
@@ -1257,7 +1522,9 @@ prune_python_caches() {
 
 # Reproducible build output, but only when the owning Git repository says it
 # is ignored. This avoids deleting tracked release artifacts or an unrelated
-# directory that merely happens to share a build-output name.
+# directory that merely happens to share a build-output name. Ignored bin, obj,
+# out and logs directories can hold files that no build recreates: those are
+# only offloaded, never deleted.
 prune_build_outputs() {
     local path
     local repo_root
@@ -1265,19 +1532,58 @@ prune_build_outputs() {
 
     command -v git >/dev/null 2>&1 || return 0
     while IFS= read -r -d '' path; do
+        is_mount "$path" && continue
+        has_tracked_files "$(dirname -- "$path")" "$(basename -- "$path")" && continue
         repo_root="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null || true)"
         [[ -n "$repo_root" && "$path" == "$repo_root"/* ]] || continue
         relative_path="${path#"$repo_root"/}"
         git -C "$repo_root" check-ignore -q -- "$relative_path" || continue
+        # A real run has offloaded these before it gets here.
+        if [[ "$DRY_RUN" == true ]] && project_supports_target "$(dirname -- "$path")" "$(basename -- "$path")"; then
+            [[ "$include_dependencies" == false ]] || continue
+            [[ "${ENFORCING:-false}" == false ]] || ! has_project_manifest "$(dirname -- "$path")" || continue
+        fi
         # Empty placeholders free nothing and only add log noise.
         [[ -n "$(find "$path" -mindepth 1 -print -quit 2>/dev/null)" ]] || continue
         prune_remove "$path"
     done < <(
         find "$1" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
             \( -type d \( -name dist -o -name build -o -name coverage -o -name .turbo -o \
-                -name .parcel-cache -o -path '*/framework/cache/phpstan' \) -print0 -prune \) -o \
+                -name .parcel-cache -o -name .nuxt -o -name .output -o -name .svelte-kit -o \
+                -name .astro -o -name .vite -o -name .serverless -o -name .aws-sam -o -name cdk.out -o \
+                -name storybook-static -o -name playwright-report -o -name test-results -o -path '*/framework/cache/phpstan' \) -print0 -prune \) -o \
             \( -type d \( -name '.*' ! -name .worktrees -o -name node_modules -o -name vendor -o \
                 -name .venv -o -name target -o -name gopath \) -prune \) 2>/dev/null
+    )
+}
+
+# Log files beside a tracked placeholder: their directory cannot be offloaded.
+prune_ignored_logs() {
+    local directory
+    local repo_root
+    local file
+    local kib
+    local -a files=()
+
+    command -v git >/dev/null 2>&1 || return 0
+    while IFS= read -r -d '' directory; do
+        is_mount "$directory" && continue
+        repo_root="$(git -C "$directory" rev-parse --show-toplevel 2>/dev/null || true)"
+        [[ -n "$repo_root" && "$directory" == "$repo_root"/* ]] || continue
+        mapfile -d '' -t files < <(git -C "$repo_root" ls-files --others -i --exclude-standard -z -- \
+            "${directory#"$repo_root"/}" 2>/dev/null)
+        [[ "${#files[@]}" -gt 0 ]] || continue
+        kib="$(cd -- "$repo_root" && printf '%s\0' "${files[@]}" | du -ck --files0-from=- 2>/dev/null | awk 'END { print $1 }' || true)"
+        if [[ "$DRY_RUN" == false ]]; then
+            for file in "${files[@]}"; do
+                rm -f -- "${repo_root:?}/${file:?}"
+            done
+        fi
+        prune_record remove "$(display_path "$directory") (${#files[@]} ignored log files)" "${kib:-0}"
+    done < <(
+        find "$1" -xdev -mindepth 1 -maxdepth "$SCAN_DEPTH" \
+            \( -type d -name logs -print0 -prune \) -o \
+            \( -type d \( -name '.*' ! -name .worktrees -o -name gopath -o "${IS_ARTIFACT[@]}" \) -prune \) 2>/dev/null
     )
 }
 
@@ -1393,6 +1699,10 @@ do_prune() {
         "prune_python_caches|Python caches"
         "prune_build_outputs|Ignored build output"
     )
+    # Not during the automatic pass of enforce, which excludes dependencies.
+    if [[ "$include_dependencies" == true ]]; then
+        steps+=("prune_ignored_logs|Ignored log files")
+    fi
     if [[ "$include_transcripts" == true ]]; then
         steps+=("prune_transcripts|Large Claude Code transcripts")
     fi
@@ -1436,22 +1746,60 @@ do_prune() {
     fi
 }
 
+# Fast path for interactive shells: inspect only the current directory and its
+# ancestors instead of rescanning $HOME. This runs synchronously on directory
+# changes so the standard install command sees ephemeral targets immediately.
+do_auto() {
+    local requested_path="${1:-$PWD}"
+    local current_path
+    local parent_path
+    local count=0
+
+    current_path="$(canonical_directory "$requested_path")"
+    case "/$current_path/" in
+        */.git/*|*/node_modules/*|*/vendor/*|*/.venv/*|*/.gradle/*|*/.terraform/*|\
+            */_build/*|*/deps/*|*/.dart_tool/*|*/.build/*)
+            return 0
+            ;;
+    esac
+
+    while [[ "$current_path" != / ]]; do
+        if has_project_manifest "$current_path"; then
+            TOLERATE_UNMANAGED=true do_link "$current_path" || return
+            count=$((count + 1))
+        fi
+
+        [[ "$current_path" == "$HOME" ]] && break
+        parent_path="$(dirname -- "$current_path")"
+        [[ "$parent_path" != "$current_path" ]] || break
+        current_path="$parent_path"
+    done
+
+    if [[ "$count" -eq 0 && "$DRY_RUN" == false ]]; then
+        return 0
+    fi
+}
+
 main() {
     local command="${1:-link}"
     if [[ $# -gt 0 ]]; then
         shift
     fi
 
-    # npm has its own --help for `install`.
+    # npm and Docker Compose have their own --help.
     case "$command:${1:-}" in
-        install:*|i:*) ;;
+        install:*|i:*|compose:*) ;;
         *:-h|*:--help) command=help ;;
     esac
-    [[ "$command" == help ]] || check_store_owner
+    if [[ "$command" != help ]]; then
+        check_store_owner
+        select_backend
+    fi
 
     case "$command" in
         enforce)    do_enforce "$@" ;;
         link)       do_link "$@" ;;
+        adopt)      do_adopt "$@" ;;
         install|i)  do_install "$@" ;;
         venv)       do_venv "$@" ;;
         status|s)   do_status "$@" ;;
@@ -1459,6 +1807,11 @@ main() {
         fix|repair) do_fix "$@" ;;
         clean)      do_clean "$@" ;;
         prune)      do_prune "$@" ;;
+        auto)       do_auto "$@" ;;
+        prepare)    do_prepare "$@" ;;
+        run)        do_run "$@" ;;
+        doctor)     do_doctor "$@" ;;
+        compose)    do_compose "$@" ;;
         help|--help|-h) show_help ;;
         *)
             echo "Unknown command: $command" >&2

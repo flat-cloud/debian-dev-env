@@ -79,28 +79,67 @@ optional bundle.
 
 ## 💾 Saving Disk Space: `nodetmp` Utility
 
-To prevent reproducible dependencies from consuming your persistent **5 GB `$HOME` disk quota**, this environment includes **`nodetmp`**. It offloads Node `node_modules`, Composer `vendor`, Python `.venv`, Rust `target`, and known package/browser caches to per-user storage under `/tmp`, then leaves symlinks in the project.
+To keep the persistent **5 GB `$HOME` disk quota** focused on source code, **`nodetmp`** offloads reproducible dependencies, caches, and Git-ignored output to per-user storage under `/tmp`. On Cloud Shell it bind-mounts that storage at the original project paths. Applications see real directories: Node keeps its normal parent-module lookup, virtualenvs retain their original paths, and Docker source mounts include dependency submounts. Existing managed symlinks are migrated without deleting their contents. Supported storage layouts include Node, PHP/Composer, Python, Rust, Maven/Gradle, Go, Ruby/Bundler, .NET/NuGet, Terraform, Elixir, Dart/Flutter, Swift, Deno, CMake, and common frontend/serverless frameworks. Git worktrees under `.worktrees` are scanned too.
 
 ### Usage
 
-- `nodetmp enforce [path]` (or `nmenforce`): Recursively finds supported projects and dependency links, safely moves dependency directories, repairs managed broken links, adopts known legacy ephemeral links, and migrates known caches. Use `--dry-run` to preview.
-- `nodetmp link [path]` (or `nmlink`): Safely moves supported dependency directories for one project and replaces them with symlinks. Use `--dry-run` to preview.
-- `nodetmp install [npm options]` (or `npmi`): Creates the `/tmp` symlink if missing, then runs `npm install`. **Use it instead of plain `npm install` and `npm ci`:** npm replaces a linked `node_modules` with a real directory in `$HOME`. If that happened, `nodetmp link` moves it back.
+- `nodetmp enforce [path]` (or `nmenforce`): Recursively prepares supported projects, including Git worktrees, migrates existing dependencies and ignored outputs, repairs managed paths, and offloads known caches. Use `--dry-run` to preview.
+- `nodetmp link [path]` (or `nmlink`): Prepares dependencies and ignored outputs for one project at their original paths. Use `--dry-run` to preview.
+- `nodetmp adopt [path]`: Explicitly converts existing user-owned `/tmp` dependency symlinks to managed mounts. Contents are copied; their external source store is retained for other consumers. Normal enforcement preserves these unmanaged links.
+- `nodetmp install [npm options]` (or `npmi`): Prepares storage, then runs `npm install`. With bind mounts, plain `npm install` and `npm ci` work too. **With the symlink backend, use this command instead of them:** npm replaces a linked `node_modules` with a real directory in `$HOME`. If that happened, `nodetmp link` moves it back.
 - `nodetmp venv` (or `pyvenv`): Creates an offloaded Python virtual environment.
 - `nodetmp status [path]` (or `nmstatus`): Displays whether project targets are linked and how much temporary disk space they use.
 - `nodetmp fix` (or `nmfix`): Scans for broken managed symlinks after container reboots and restores their targets, then reinstalls dependencies with npm, pnpm, Yarn or Bun (the lockfile decides), Composer, or pip. Add `--no-install` to skip that.
 - `nodetmp scan [path]`: Audits all supported dependency locations and disk usage.
-- `nodetmp clean [path]`: Removes only `nodetmp`-managed links and temporary data for one project.
-- `nodetmp prune [path]` (or `nmprune`): Offloads real dependency directories, removes unreferenced temporary dependency stores, prunes every superseded Codex package release, clears the NVM download cache, removes logs and ignored `dist` builds, and prunes Docker images unused by containers plus Docker build cache. Use `--dry-run` to preview local changes and Docker usage, or `--no-docker`, `--no-deps`, and `--no-binaries` to exclude a category. It also offloads the virtualenvs of Gemini plugins (`~/.gemini/config/plugins`, `~/.gemini/extensions`), and removes ignored PHPStan caches and stale Claude Code update downloads. When the disk is at least 80% full, it ends with the largest folders it left alone.
+- `nodetmp clean [path]`: Unmounts or unlinks the managed paths of one project and removes their temporary data. Stop the project's processes first.
+- `nodetmp prune [path]` (or `nmprune`): Offloads real dependency directories and ignored build and test outputs, removes unreferenced temporary dependency stores, prunes every superseded Codex package release, clears the NVM download cache, removes logs and ignored build outputs that could not be offloaded, and prunes Docker images unused by containers plus Docker build cache. Use `--dry-run` to preview local changes and Docker usage, or `--no-docker`, `--no-deps`, and `--no-binaries` to exclude a category. It also offloads the virtualenvs of Gemini plugins (`~/.gemini/config/plugins`, `~/.gemini/extensions`), and removes ignored PHPStan caches and stale Claude Code update downloads. When the disk is at least 80% full, it ends with the largest folders it left alone.
 - `nodetmp prune --transcripts`: Also deletes Claude Code session transcripts of 10 MB or more, including their subagents. **This cannot be undone, and those sessions can no longer be resumed**, so write handover notes first and check `--dry-run --transcripts`. Running sessions, sessions used in the last day, tool output, and memory files are kept. Change the limit with `NODETMP_TRANSCRIPT_MIN_MB`.
+- `nodetmp auto [path]`: Fast incremental enforcement for the current directory and manifest-bearing parents; it never performs a recursive home scan.
+- `nodetmp prepare [path]`: Prepares mounts, restores dependencies when fingerprints or required files change, and runs configured readiness checks.
+- `nodetmp run [path] -- command [args...]`: Runs `prepare`, loads the runtime/cache environment, and replaces itself with the service. Signals, arguments, and exit codes are preserved.
+- `nodetmp doctor [path]`: Checks mount identity, permissions, dependency presence, and configured checks without installing dependencies.
+- `nodetmp compose [args...]`: Prepares host mounts and the root project's optional restore recipe before invoking Docker Compose. Use the project's working directory and normal Compose flags.
 
-`nodetmp` refuses to replace or remove symlinks it does not manage, except known legacy dependency stores under `/tmp`, which enforcement safely migrates. It never moves a directory that contains Git-tracked files, and it treats `vendor` and `target` as dependencies only next to a `composer.json` or `Cargo.toml`. Transfers are copied to a staging directory before the persistent original is removed. Pruning keeps active dependency stores, current Codex releases, Claude Code versions that are running or still being installed, installed NVM runtimes, Docker images referenced by containers, and `dist` directories not confirmed ignored by Git. Set `NODETMP_STORE_DIR` to override its temporary storage root.
+`nodetmp` refuses to replace mounts and symlinks it does not manage, except known legacy dependency stores and broken links under `/tmp`. `enforce` leaves the links of other tools unchanged and continues. It never moves a directory that contains Git-tracked files, even force-added ones in an ignored directory. It treats `vendor`, `target` and `deps` as dependencies only next to their manifest, such as `composer.json`, `Cargo.toml` or `mix.exs`. Transfers are copied to a staging directory before the persistent original is removed, and a failed copy or mount stops the operation. Passwordless `sudo` is used for bind mounts and, when necessary, to remove copied files that a container owns. Per-project locks serialize migration, restoration, and cleanup.
 
-A renamed project keeps its offloaded dependencies at the next `enforce` or `link`. npm workspaces and Composer autoloading keep working, because the temporary store links back to the project's own files.
+Pruning keeps mounted output, dependency stores in use by projects, host mounts or Docker containers, current Codex releases, Claude Code versions that are running or still being installed, installed NVM runtimes, Docker images referenced by containers, and build directories not confirmed ignored by Git. If Docker cannot say which directories its containers use, unreferenced stores are kept.
 
-The installer runs `nodetmp enforce`, and each boot runs `nodetmp fix --no-install`. Existing real dependency directories are moved to `/tmp`; after a Cloud Shell VM reset, broken managed links are recreated with empty targets (Gemini plugins get an empty virtualenv, which their launchers fill). Enforcement never downloads packages. Run the install command (`npmi`, `composer install`, `uv sync`, and so on) when you first need a project in the new session. `nmfix` remains available when you explicitly want broken links restored and dependencies installed.
+`NODETMP_BACKEND=auto` selects bind mounts when passwordless root access is available and the system permits mounts; `NODETMP_BACKEND=bind` requires them. Elsewhere, symlinks are used; `NODETMP_BACKEND=symlink` selects them explicitly. Service startup checks require bind mounts. A mount failure never silently reports successful preparation. Set `NODETMP_STORE_DIR` to an absolute, dedicated storage root to override `/tmp/dev_tmp_store/$UID`.
 
-The cache setup is active in both login Bash and Zsh. It covers npm, pnpm, Yarn, Bun, pip, uv, Composer, Go build, Playwright, Puppeteer, and Cypress caches without moving persistent configuration or credentials.
+The installer runs `nodetmp enforce`, and each boot runs `nodetmp fix --no-install` before Nginx and PostgreSQL start. Bash and Zsh have a directory-change hook; Bash also prepares paths during `cd`, before an `&&`-chained install runs, unless you already supplied your own `cd` function. Preparation errors are visible and retryable. The hook inspects only the current path and its parents and never installs packages. Set `NODETMP_AUTO_DISABLED=1` to disable it. Upgrade storage tooling alone with `bash scripts/install-storage.sh`; existing shell customizations are preserved.
+
+**Offloaded directories do not survive a VM reset.** This includes ignored `logs`, `bin`, `obj` and `out` directories next to a project manifest. Keep files that you cannot rebuild elsewhere, or track them in Git.
+
+A renamed project keeps its offloaded dependencies at the next `enforce` or `link`. With the symlink backend, npm workspaces and Composer autoloading keep working because the temporary store links back to the project's own files. Gemini plugin virtualenvs are always symlinks; after a reset they get an empty virtualenv, which their launchers fill.
+
+After a Cloud Shell VM reset, `fix --no-install` and `enforce` recreate empty mounts or link targets without downloads. Run the install command (`npm ci`, `composer install`, `uv sync`, and so on) when you first need a project in the new session, or run `nmfix` to restore and install everything. For services, use `nodetmp run` as the service's startup command to restore dependencies before launch. Default restore adapters cover locked npm/pnpm/Yarn/Bun, Composer, uv, requirements-based Python, Bundler, Go modules, and Cargo fetch. Installed NVM runtimes are selected for noninteractive Node services, honoring `.nvmrc`; missing runtimes produce an error instead of a runtime download. Other stacks and build steps use an explicit project recipe.
+
+For example, a Node application can commit this `.nodetmp.json`:
+
+```json
+{
+  "version": 1,
+  "targets": ["dist-server"],
+  "prepare": [["npm", "ci", "--no-audit"], ["npm", "run", "build"]],
+  "ready": ["node_modules/.package-lock.json", "dist/index.html", "dist-server/index.js"],
+  "check": [["node", "-e", "require.resolve('react')"]]
+}
+```
+
+`targets` are immediate, Git-ignored directories without tracked files. `prepare` and `check` contain argument arrays, executed only by explicit `prepare`/`run`/`doctor`/`compose` commands, never by merely entering a repository. `ready` lists project-relative files that must be readable. A missing file, failed cached check, changed lockfile/configuration, changed Node runtime, or missing temporary stamp triggers restoration. Checks run at every startup; failure prevents launch. Builds are not automatically rerun for every source edit: run the project's build command or remove a declared ready output when a rebuild is needed.
+
+```bash
+nodetmp run ~/my-app -- node dist-server/index.js
+nodetmp doctor ~/my-app
+```
+
+Use that command in your process manager with the project's owner as the service user and its absolute `nodetmp` path. For PM2, set `script` to `/home/USER/.local/bin/nodetmp`, `interpreter` to `none`, and `args` to `["run", "/home/USER/my-app", "--", "node", "dist-server/index.js"]`. For systemd, use the equivalent `ExecStart` and `User=USER`. Services must be able to traverse the original project path; bind mounts do not widen permissions or bypass `ProtectHome`. For systemd units with `PrivateTmp=yes`, expose just the offload store with `BindPaths=/tmp/dev_tmp_store/UID` after host boot enforcement has created it, so startup checks/cache paths see the same storage while the rest of `/tmp` remains private.
+
+The cache setup is active in both login Bash and Zsh. It covers npm, pnpm, Yarn, Bun, pip/uv/Poetry/PDM, Composer, Go, Bundler, Gradle, Maven, NuGet, Cargo registries, Deno, Dart, Terraform plugins, C/C++ ccache, Playwright, Puppeteer, Cypress, and Docker Buildx client state without moving persistent configuration or credentials.
+
+Docker image layers, BuildKit cache, containers, and named volumes live under this VM's ephemeral `/var/lib/docker`. Image-only services already carry their own dependencies. For development source binds, establish host mounts before container creation (`nodetmp compose up -d`); Docker's default recursive bind behavior includes them at the original container paths without exposing the private store. Containers already running before migration may need recreation to see new submounts. Use a project recipe with container-based install/check commands when native dependencies need the container's OS/ABI, or use image-installed dependencies/named volumes. A host install must not be assumed compatible with a different container OS.
+
+Tools which delete a mounted directory itself (rather than its contents) receive `EBUSY`; use their content-only clean mode, `nodetmp clean` followed by preparation, or build within the container's writable layer. This prevents an installer from silently replacing an offloaded path with a home-disk directory.
 
 ### Claude Code `cloudshell` skill
 
@@ -140,4 +179,7 @@ Run the syntax checks and all tests, in parallel, before you commit. They need n
 
 ```bash
 ./tests/run.sh
+# The real mount test is skipped without passwordless sudo or npm. An image that
+# already exists also tests Docker:
+NODETMP_TEST_IMAGE=<image with node> bash tests/nodetmp_mount_test.sh
 ```

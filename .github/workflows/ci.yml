@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -q && sudo apt-get install -q -y zsh rsync
-      - run: shellcheck -S error bin/* install.sh claude/skills/cloudshell/scripts/*.sh dotfiles/.customize_environment dotfiles/dependency-cache-env.sh tests/*.sh
+      - run: shellcheck -S error bin/* install.sh claude/skills/cloudshell/scripts/*.sh dotfiles/.customize_environment dotfiles/dependency-cache-env.sh dotfiles/nodetmp-auto.sh lib/*.sh scripts/*.sh tests/*.sh
       - run: ./tests/run.sh
 
   install:

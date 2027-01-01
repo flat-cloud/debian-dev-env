@@ -15,7 +15,7 @@ Existing tools do most of this. Reuse them and don't write new cleanup code:
 | Tool | Does |
 |------|------|
 | `nodetmp` (`~/.local/bin/nodetmp`) | Moves `node_modules`, `vendor`, `.venv`, `target`, `.next` and package caches to `/tmp/dev_tmp_store/$UID` and leaves symlinks. Also repairs broken links and prunes builds and old binaries. Run `nodetmp help` for details. |
-| `~/.customize_environment` | Cloud Shell runs this as root at each VM boot. It reinstalls system packages (zsh, tailscale) and runs `nodetmp fix --no-install`, which recreates the `/tmp` targets of every managed project and cache link. Put new `apt` tools here. Do not install them by hand: a manual install is lost on the next VM recycle. Log: `/var/log/customize_environment`. |
+| `~/.customize_environment` | Cloud Shell runs this as root at each VM boot. It runs `nodetmp fix --no-install`, which recreates the `/tmp` targets of every managed project and cache link, and then reinstalls system packages (zsh, tailscale). Put new `apt` tools here. Do not install them by hand: a manual install is lost on the next VM recycle. Log: `/var/log/customize_environment`. |
 | `scripts/worktrees.sh` (this skill) | Fetches, fast-forwards the local base branch, and removes clean worktrees whose work is already in the base branch. |
 
 ## Workflow
@@ -29,7 +29,10 @@ Run each step as a dry run first. Show the user what will go. Then apply.
 2. **Offload dependencies.** Run `nodetmp enforce --dry-run`, then
    `nodetmp enforce`. `enforce` skips hidden directories except `.worktrees/`.
    For a worktree elsewhere, run `nodetmp enforce <worktree-path>` right after
-   you create it, before `npm install` / `composer install`.
+   you create it, before `npmi` / `composer install`. Do not use plain
+   `npm install` or `npm ci`: npm replaces the link with a real directory in
+   home. Use `nodetmp install [npm options]` (`npmi`). If it already happened,
+   run `nodetmp link`.
 3. **Prune.** Run `nodetmp prune --dry-run`, then `nodetmp prune`. The prune
    removes superseded Codex releases and old Claude Code versions (it keeps
    the target of `~/.local/bin/claude`), offloads real dependency dirs and
@@ -68,6 +71,9 @@ Run each step as a dry run first. Show the user what will go. Then apply.
    - For an unmerged worktree that is far behind base, suggest a rebase. Do not
      rebase it yourself.
 5. **Verify.** Run `df -h ~` again. Report before and after.
+
+For a quick overview of the whole setup, run `./install.sh --check` in
+`~/debian-dev-env`. It changes nothing.
 
 ## After a VM recycle
 

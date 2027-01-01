@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -q -y zsh rsync
+      - run: shellcheck -S error bin/* install.sh claude/skills/cloudshell/scripts/*.sh dotfiles/.customize_environment dotfiles/dependency-cache-env.sh tests/*.sh
+      - run: ./tests/run.sh
+
+  install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./install.sh
+      - run: ./install.sh --check

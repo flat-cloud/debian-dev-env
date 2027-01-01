@@ -7,8 +7,15 @@
 #                                           staging, develop, main, master; origin/ preferred)
 set -uo pipefail
 apply=0
-[[ ${1:-} == --apply ]] && { apply=1; shift; }
-repos=("$@")
+repos=()
+for arg; do
+  case $arg in
+    --apply) apply=1 ;;
+    -h|--help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit ;;
+    -*) echo "unknown option: $arg (see --help)" >&2; exit 2 ;;
+    *) repos+=("$arg") ;;
+  esac
+done
 ((${#repos[@]})) || mapfile -t repos < <(find "$HOME/work" -mindepth 2 -maxdepth 2 -type d -name .git -printf '%h\n' | sort)
 
 # True when every change in <rev> is already in <base>. The squash check builds a

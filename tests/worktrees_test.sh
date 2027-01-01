@@ -50,7 +50,11 @@ for name in fresh detached ff merged squashed unmerged; do
     [[ -d "../$name" ]] || fail "dry run removed $name"
 done
 
-"$BASH" "$WORKTREES" --apply >/dev/null
+"$BASH" "$WORKTREES" --help | grep -F -- "--apply" >/dev/null || fail "--help does not explain --apply"
+if "$BASH" "$WORKTREES" --aply >/dev/null 2>&1; then fail "unknown option was accepted"; fi
+
+# The option also counts after the repository.
+"$BASH" "$WORKTREES" "$HOME/work/repo" --apply >/dev/null
 for name in ff merged squashed; do
     [[ ! -e "../$name" ]] || fail "$name should have been removed"
 done

@@ -192,4 +192,19 @@ for target in node_modules dist .cache-x; do sudo -n umount "$switched/$target";
 for target in node_modules dist .cache-x; do
     mountpoint -q "$switched/$target" || fail "fix did not mount $target again"
 done
+# A dependency link that is committed stays a link; Git must see no change.
+tracked="$TASK_ROOT/tracked-link"
+mkdir -p "$tracked/node_modules" "$TASK_ROOT/no-project/node_modules"
+git -C "$tracked" init -q
+printf '{}' >"$tracked/package.json"
+printf kept >"$tracked/node_modules/keep"
+NODETMP_BACKEND=symlink "$NODETMP" link "$tracked"
+git -C "$tracked" add -A
+"$NODETMP" link "$tracked"
+[[ -L "$tracked/node_modules" && -f "$tracked/node_modules/keep" ]] || fail 'a committed link was replaced'
+[[ -z "$(git -C "$tracked" diff --name-only)" ]] || fail 'Git reports a changed link'
+
+# An empty folder without a project is not a broken mount.
+if "$NODETMP" scan "$TASK_ROOT" | grep -F "[BROKEN]  $TASK_ROOT/no-project"; then fail 'scan reported an unrelated empty folder'; fi
+
 echo 'PASS: real mounts, npm ci, service restore, checks, exit codes, prune, remount, clean'

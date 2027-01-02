@@ -63,6 +63,7 @@ for name in .zshrc .customize_environment; do
     cmp -s "$REPO_ROOT/dotfiles/$name" "$HOME/$name" || fail "$name was not deployed"
 done
 [[ -x "$HOME/.local/bin/shellsync" ]] || fail "shellsync was not installed"
+[[ -x "$HOME/.local/bin/dbbackup" ]] || fail "dbbackup was not installed"
 [[ "$(cat "$HOME"/.zshrc.bak.*)" == "my zshrc" ]] || fail ".zshrc was not backed up"
 grep -q -- '--statedir="$ts_home/.tailscale"' "$HOME/.customize_environment" || \
     fail "tailscaled starts without --statedir, which disables Tailscale SSH"

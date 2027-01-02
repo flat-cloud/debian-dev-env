@@ -1,0 +1,530 @@
+#!/usr/bin/env bash
+# Back up databases and volumes to object storage, and restore them while the node
+# is out of its load balancer. rclone does the transfers; systemd runs the schedule.
+
+set -euo pipefail
+umask 022
+
+show_help() {
+    cat <<'HELP'
+Usage: dbbackup init JOB       Create a commented config file
+       dbbackup backup JOB     Back up now, then remove backups beyond KEEP
+       dbbackup list JOB       List the stored backups
+       dbbackup restore [--apply] [--no-safety-copy] JOB [BACKUP]
+       dbbackup drain JOB      Take this node out of the load balancer
+       dbbackup ready JOB      Check the database, then return this node
+       dbbackup install JOB    Schedule the backup with systemd (needs root)
+
+Reads /etc/dbbackup/JOB.conf, or else ~/.config/dbbackup/JOB.conf.
+
+restore previews; pass --apply to restore BACKUP, or the latest one. It
+downloads and tests the backup, drains the node, stores a safety copy of the
+current data in pre-restore/, restores, and returns the node to the load
+balancer. If the restore or CHECK_COMMAND fails, the node stays drained and
+scheduled backups stop, so that broken data never replaces good backups.
+HELP
+}
+
+show_template() {
+    cat <<'TEMPLATE'
+# dbbackup job. Bash syntax: put values with spaces or $ in single quotes.
+
+# Source: postgres, mysql (also MariaDB), sqlite, files, or command
+ENGINE=postgres
+# Database name. For sqlite, the absolute path of the file.
+DATABASE=app
+# Without DB_HOST, the local socket is used.
+#DB_HOST=127.0.0.1
+#DB_PORT=5432
+#DB_USER=app
+#DB_PASSWORD='secret'
+#DUMP_OPTIONS=(--exclude-table=sessions)
+#RESTORE_OPTIONS=(--no-owner)
+# ENGINE=files archives directories, such as mounted disks and Docker volumes. Do
+# not use it for the files of a running database: that copy would be damaged.
+#DIRECTORIES=(/mnt/uploads /var/lib/docker/volumes/app_media/_data)
+#DUMP_OPTIONS=(--exclude='*.log')
+# To restore where the volume is mounted in another place:
+#RESTORE_OPTIONS=(--transform='s|^mnt/uploads|mnt/disk2/uploads|')
+# ENGINE=command supports any other database: dump to stdout, restore from stdin.
+#DUMP_COMMAND='mongodump --archive --gzip --db=app'
+#RESTORE_COMMAND='mongorestore --archive --gzip --drop'
+
+# These must be mounted, or the job fails. List every volume that the source or
+# DESTINATION uses; an unmounted one looks like an empty directory.
+#MOUNTS=(/mnt/uploads /mnt/backup)
+
+# Storage: s3, r2, gcs, gdrive, custom (any S3-compatible address), or rclone
+STORAGE=s3
+# Bucket and optional folder; for gdrive, a folder. The job name is added.
+DESTINATION=my-bucket/backups
+# s3, r2, custom. Without keys, s3 uses the AWS environment or instance role.
+#ACCESS_KEY_ID=
+#SECRET_ACCESS_KEY=
+#REGION=us-east-1
+# r2: https://ACCOUNT_ID.r2.cloudflarestorage.com   custom: your own address
+#ENDPOINT=https://minio.example.com:9000
+# gcs, gdrive: service account key. Without it, gcs uses the default credentials.
+#CREDENTIALS_FILE=/etc/dbbackup/service-account.json
+# gdrive: service accounts have no space of their own, so use a shared drive.
+#SHARED_DRIVE_ID=
+# STORAGE=rclone uses a remote from `rclone config`: a personal Google Drive,
+# SFTP, WebDAV, Azure, an encrypted remote, and so on. A path also works.
+#DESTINATION=mydrive:backups
+#DESTINATION=/mnt/backup
+#RCLONE_CONFIG=/var/lib/dbbackup/app/rclone.conf
+
+# Number of backups to keep. 0 never deletes; use bucket lifecycle rules then.
+KEEP=14
+
+# Run `dbbackup install` again after you change these two.
+SCHEDULE='*-*-* 03:00:00'
+RUN_AS=root
+
+# Load balancer. While the node is drained, the file `drain` exists in
+# /var/lib/dbbackup/JOB; let your health check return 503 then. The commands are
+# optional, for load balancers with an API. If DRAIN_COMMAND fails, the restore
+# stops before it changes anything.
+DRAIN_SECONDS=30
+#DRAIN_COMMAND='echo "set server app/node1 state drain" | socat - /run/haproxy/admin.sock | (! grep .)'
+#READY_COMMAND='echo "set server app/node1 state ready" | socat - /run/haproxy/admin.sock | (! grep .)'
+# Must succeed before the node returns.
+#CHECK_COMMAND='psql -d app -c "SELECT 1 FROM users LIMIT 1"'
+TEMPLATE
+}
+
+die() {
+    echo "dbbackup: $*" >&2
+    exit 1
+}
+
+load_job() {
+    local directory owner mode
+    for directory in /etc/dbbackup "${HOME:-}/.config/dbbackup"; do
+        config="$directory/$job.conf"
+        [[ ! -e "$config" ]] || break
+    done
+    [[ -e "$config" ]] || die "no config for $job; create one: dbbackup init $job"
+    [[ -r "$config" ]] || die "cannot read $config; use sudo"
+    state="${HOME:-}/.local/state/dbbackup/$job"
+    [[ "$config" != /etc/* ]] || state="/var/lib/dbbackup/$job"
+
+    # The config is code and holds passwords.
+    read -r owner mode < <(stat -Lc '%u %a' "$config")
+    (((owner == 0 || owner == EUID) && (8#$mode & 8#027) == 0)) || \
+        die "$config must belong to root or to you, and be private: chmod 600"
+
+    DB_HOST="" DB_PORT="" DB_USER="" DB_PASSWORD="" DUMP_OPTIONS=() RESTORE_OPTIONS=()
+    DIRECTORIES=() MOUNTS=()
+    ACCESS_KEY_ID="" SECRET_ACCESS_KEY="" REGION="" ENDPOINT="" CREDENTIALS_FILE="" SHARED_DRIVE_ID=""
+    ENGINE="" DATABASE="" STORAGE="" DESTINATION="" KEEP=14 SCHEDULE="*-*-* 03:00:00" RUN_AS=root
+    DRAIN_SECONDS=30 DRAIN_COMMAND="" READY_COMMAND="" CHECK_COMMAND=""
+    # Export, so that the commands and rclone see the settings too.
+    set -a
+    # shellcheck source=/dev/null
+    . "$config"
+    set +a
+    [[ "$KEEP" =~ ^[0-9]+$ && "$DRAIN_SECONDS" =~ ^[0-9]+$ ]] || die "KEEP and DRAIN_SECONDS must be whole numbers"
+}
+
+configure_engine() {
+    local name variable tools=()
+    case "$ENGINE" in
+        postgres)
+            extension=dump tools=(pg_dump pg_restore psql)
+            for name in HOST PORT USER PASSWORD; do
+                variable="DB_$name"
+                [[ -z "${!variable}" ]] || export "PG$name=${!variable}"
+            done
+            ;;
+        mysql)
+            extension=sql.gz
+            mysql_client="$(command -v mariadb || command -v mysql)" || die "the mysql client is missing"
+            mysql_dump="$(command -v mariadb-dump || command -v mysqldump)" || die "mysqldump is missing"
+            mysql_login=()
+            for name in HOST PORT USER; do
+                variable="DB_$name"
+                [[ -z "${!variable}" ]] || mysql_login+=("--${name,,}=${!variable}")
+            done
+            [[ -z "$DB_PASSWORD" ]] || export MYSQL_PWD="$DB_PASSWORD"
+            ;;
+        sqlite)
+            extension=sqlite.gz tools=(sqlite3)
+            [[ "$DATABASE" == /* ]] || die "DATABASE must be an absolute path for sqlite"
+            ;;
+        files)
+            extension=tar.gz tools=(tar)
+            ((${#DIRECTORIES[@]} > 0)) || die "set DIRECTORIES"
+            for name in "${DIRECTORIES[@]}"; do
+                [[ "$name" == /?* ]] || die "DIRECTORIES needs absolute paths, not $name"
+            done
+            ;;
+        command)
+            extension=bin
+            [[ -n "${DUMP_COMMAND:-}" && -n "${RESTORE_COMMAND:-}" ]] || die "set DUMP_COMMAND and RESTORE_COMMAND"
+            ;;
+        *) die "unknown ENGINE: $ENGINE" ;;
+    esac
+    [[ -n "$DATABASE" || "$ENGINE" == command || "$ENGINE" == files ]] || die "set DATABASE"
+    for name in "${tools[@]}" rclone; do
+        command -v "$name" >/dev/null 2>&1 || die "$name is missing; install its package"
+    done
+}
+
+# Set an option of the rclone remote, unless the config file already did.
+remote_option() {
+    local variable="RCLONE_CONFIG_STORE_$1"
+    [[ -z "$2" || -n "${!variable:-}" ]] || export "$variable=$2"
+}
+
+configure_storage() {
+    [[ -n "$DESTINATION" ]] || die "set DESTINATION"
+    remote="store:$DESTINATION"
+    case "$STORAGE" in
+        s3 | r2 | custom)
+            remote_option TYPE s3
+            case "$STORAGE" in
+                s3) remote_option PROVIDER AWS ;;
+                r2) remote_option PROVIDER Cloudflare; REGION="${REGION:-auto}" ;;
+                custom) remote_option PROVIDER Other ;;
+            esac
+            [[ "$STORAGE" == s3 || "$ENDPOINT" == http*://* ]] || die "$STORAGE needs ENDPOINT=https://..."
+            remote_option ENDPOINT "$ENDPOINT"
+            remote_option REGION "$REGION"
+            remote_option ACCESS_KEY_ID "$ACCESS_KEY_ID"
+            remote_option SECRET_ACCESS_KEY "$SECRET_ACCESS_KEY"
+            remote_option ENV_AUTH true
+            # Keys that are limited to one bucket may not create buckets.
+            remote_option NO_CHECK_BUCKET true
+            ;;
+        gcs)
+            remote_option TYPE "google cloud storage"
+            remote_option BUCKET_POLICY_ONLY true
+            remote_option NO_CHECK_BUCKET true
+            [[ -n "$CREDENTIALS_FILE" ]] || remote_option ENV_AUTH true
+            ;;
+        gdrive)
+            [[ -n "$CREDENTIALS_FILE" ]] || \
+                die "gdrive needs CREDENTIALS_FILE; for a personal account, run rclone config and set STORAGE=rclone"
+            remote_option TYPE drive
+            remote_option SCOPE drive
+            remote_option TEAM_DRIVE "$SHARED_DRIVE_ID"
+            ;;
+        rclone) remote="$DESTINATION" ;;
+        *) die "unknown STORAGE: $STORAGE" ;;
+    esac
+    if [[ "$STORAGE" == gcs || "$STORAGE" == gdrive ]]; then
+        [[ -z "$CREDENTIALS_FILE" || -r "$CREDENTIALS_FILE" ]] || die "cannot read $CREDENTIALS_FILE"
+        remote_option SERVICE_ACCOUNT_FILE "$CREDENTIALS_FILE"
+    fi
+    # Only a named remote needs the user's own rclone config.
+    [[ "$STORAGE" == rclone && "$DESTINATION" != [/:]* ]] || export RCLONE_CONFIG=/dev/null
+    [[ "$remote" == *[:/] ]] || remote+=/
+    remote+="$job"
+}
+
+# An unmounted volume would be stored as an empty backup, or restored onto the
+# disk below it.
+check_mounts() {
+    local directory
+    for directory in "${MOUNTS[@]}"; do
+        mountpoint -q -- "$directory" || die "$directory is not mounted"
+    done
+}
+
+# Write a backup of the source to a file.
+dump() {
+    local directory status=0 gtid=()
+    case "$ENGINE" in
+        postgres) pg_dump --format=custom --dbname="$DATABASE" "${DUMP_OPTIONS[@]}" >"$1" ;;
+        mysql)
+            # A server with GTIDs refuses a dump that sets them. MariaDB has no such option.
+            [[ "$("$mysql_dump" --help)" != *--set-gtid-purged* ]] || gtid=(--set-gtid-purged=OFF)
+            "$mysql_dump" "${mysql_login[@]}" "${gtid[@]}" --single-transaction --routines --triggers --events \
+                --no-tablespaces "${DUMP_OPTIONS[@]}" "$DATABASE" | gzip >"$1"
+            ;;
+        sqlite)
+            # sqlite3 would create a missing file and back up an empty database.
+            [[ -f "$DATABASE" ]] || die "no database at $DATABASE"
+            (cd "$work" && sqlite3 "$DATABASE" ".timeout 60000" ".backup copy.db")
+            [[ "$(sqlite3 "$work/copy.db" "PRAGMA integrity_check")" == ok ]] || die "$DATABASE is damaged"
+            gzip <"$work/copy.db" >"$1"
+            rm -f -- "$work/copy.db"
+            ;;
+        files)
+            for directory in "${DIRECTORIES[@]}"; do
+                [[ ! -L "${directory%/}" ]] || die "$directory is a link; set the directory that it points to"
+            done
+            tar --create --gzip --file="$1" --directory=/ --numeric-owner --acls --xattrs \
+                --exclude="${work#/}" "${DUMP_OPTIONS[@]}" -- "${DIRECTORIES[@]#/}" || status=$?
+            # Status 1: a file changed or disappeared during the copy. Others are errors.
+            ((status <= 1)) || die "tar failed"
+            ;;
+        command) bash -o pipefail -c "$DUMP_COMMAND" >"$1" ;;
+    esac
+}
+
+# Read a whole backup file, to find damage before it matters.
+verify() {
+    case "$ENGINE" in
+        postgres) pg_restore --file=/dev/null "$1" ;;
+        mysql | sqlite | files) gzip -t "$1" ;;
+        command) [[ -s "$1" ]] ;;
+    esac || die "the backup is empty or damaged: $(basename -- "$1")"
+}
+
+load_backup() {
+    local psql_options=(--quiet --no-psqlrc --output=/dev/null --set=ON_ERROR_STOP=1 --dbname="$DATABASE")
+    case "$ENGINE" in
+        postgres)
+            # An open transaction would block the restore forever. Requests had
+            # DRAIN_SECONDS to finish, so close the connections that remain in one.
+            psql "${psql_options[@]}" --command="
+                SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                WHERE datname = current_database() AND pid <> pg_backend_pid()
+                AND backend_type = 'client backend' AND xact_start IS NOT NULL"
+            # One transaction: pg_restore writes the COMMIT last, so any failure
+            # leaves the current data. Drop the tables of the backup with CASCADE
+            # first, because a newer table may have a foreign key to them.
+            pg_restore --list "$1" | grep -E '^[0-9]+; [0-9]+ [0-9]+ TABLE ' |
+                grep -vE ' TABLE (DATA|ATTACH) ' >"$work/tables" || true
+            {
+                echo "SET client_min_messages = error; BEGIN;"
+                pg_restore --clean --if-exists --use-list="$work/tables" --file=- \
+                    "${RESTORE_OPTIONS[@]}" "$1" |
+                    sed -n 's/^\(DROP TABLE IF EXISTS .*\);$/\1 CASCADE;/p'
+                pg_restore --clean --if-exists --single-transaction --file=- "${RESTORE_OPTIONS[@]}" "$1"
+            } | psql "${psql_options[@]}"
+            ;;
+        mysql)
+            gzip -dc "$1" | "$mysql_client" "${mysql_login[@]}" \
+                --init-command="SET SESSION lock_wait_timeout=60" "${RESTORE_OPTIONS[@]}" "$DATABASE"
+            ;;
+        sqlite)
+            # .restore writes through SQLite's locks; replacing the file would not.
+            gzip -dc "$1" >"$work/copy.db"
+            (cd "$work" && sqlite3 "$DATABASE" ".timeout 60000" ".restore copy.db")
+            ;;
+        files)
+            # Files that were created after the backup stay.
+            tar --extract --gzip --file="$1" --directory=/ --preserve-permissions --numeric-owner \
+                --acls --xattrs "${RESTORE_OPTIONS[@]}"
+            ;;
+        command) bash -o pipefail -c "$RESTORE_COMMAND" <"$1" ;;
+    esac
+}
+
+# Print the names of this job's backups in a folder, oldest first.
+list_backups() {
+    local listing status=0
+    listing="$(rclone lsf --files-only "$remote/$1")" || status=$?
+    # Status 3: the folder does not exist yet.
+    ((status == 0 || status == 3)) || die "cannot list $remote/$1"
+    grep -E "^$name_pattern\$" <<<"$listing" | LC_ALL=C sort || true
+}
+
+# Store a backup in a folder and remove the oldest ones there.
+store_backup() {
+    local folder="$1" name backups old
+    name="$(date -u +%Y%m%dT%H%M%SZ)-${HOSTNAME//[^a-zA-Z0-9]/-}.$extension"
+    dump "$work/$name"
+    verify "$work/$name"
+    rclone copyto "$work/$name" "$remote/$folder$name"
+    echo "Stored $remote/$folder$name ($(stat -c %s "$work/$name") bytes)"
+    rm -f -- "$work/$name"
+    ((KEEP > 0)) || return 0
+    backups="$(list_backups "$folder")"
+    while read -r old; do
+        [[ -n "$old" ]] || continue
+        rclone deletefile "$remote/$folder$old"
+        echo "Removed $folder$old"
+    done < <(head -n "-$KEEP" <<<"$backups")
+}
+
+lock_job() {
+    exec 9>"$state/lock"
+    flock -n 9 || die "another dbbackup run is active for $job"
+}
+
+run_hook() {
+    # Without the lock, which a background process would otherwise keep.
+    [[ -z "${!1}" ]] || bash -o pipefail -c "${!1}" 9>&-
+}
+
+drain() {
+    run_hook DRAIN_COMMAND || die "DRAIN_COMMAND failed; the data was not changed"
+    touch "$state/drain"
+    echo "Drained this node; waiting $DRAIN_SECONDS seconds for open requests"
+    sleep "$DRAIN_SECONDS" 9>&-
+}
+
+ready() {
+    run_hook CHECK_COMMAND || die "CHECK_COMMAND failed; this node stays drained"
+    run_hook READY_COMMAND || die "READY_COMMAND failed; this node stays drained"
+    rm -f -- "$state/drain"
+    echo "This node is ready"
+}
+
+# Runs at every exit, also after Ctrl-C or a lost connection.
+finish() {
+    rm -rf -- "$work"
+    case "$phase" in
+        unchanged) ready ;;
+        changed)
+            echo "dbbackup: the restore did not finish; this node stays drained. Restore again, or fix it and run: dbbackup ready $job" >&2
+            ;;
+    esac
+}
+
+restore_job() {
+    local name="$1" backups
+    if [[ "$name" == latest ]]; then
+        backups="$(list_backups "")"
+        name="$(tail -n 1 <<<"$backups")"
+        [[ -n "$name" ]] || die "no backups in $remote"
+    fi
+    [[ "${name#pre-restore/}" =~ ^$name_pattern$ ]] || die "not a backup of this job: $name; see: dbbackup list $job"
+    echo "Restore $remote/$name into $ENGINE ${DATABASE:-${DIRECTORIES[*]}}"
+    if [[ "$apply" != true ]]; then
+        echo "Preview only; nothing changed. Add --apply to replace the current data."
+        return
+    fi
+
+    lock_job
+    rclone copyto "$remote/$name" "$work/restore.$extension"
+    verify "$work/restore.$extension"
+    # A node that was already drained stays so if this stops early.
+    [[ -e "$state/drain" ]] || phase=unchanged
+    drain
+    if [[ "$safety_copy" == true ]]; then
+        echo "Storing a safety copy; if the current data is broken or missing, use --no-safety-copy"
+        store_backup pre-restore/
+    fi
+    phase=changed
+    load_backup "$work/restore.$extension"
+    ready
+    phase=""
+}
+
+init_job() {
+    local directory="${HOME:-}/.config/dbbackup"
+    ((EUID != 0)) || directory=/etc/dbbackup
+    config="$directory/$job.conf"
+    [[ ! -e "$config" ]] || die "$config exists"
+    mkdir -p "$directory"
+    (umask 077 && show_template >"$config")
+    echo "Edit $config, then run: dbbackup backup $job"
+}
+
+install_job() {
+    local unit="/etc/systemd/system/dbbackup-$job"
+    [[ -d /run/systemd/system ]] || die "systemd is not running on this machine"
+    [[ "$config" == /etc/dbbackup/* ]] || die "a system service needs /etc/dbbackup/$job.conf"
+    systemd-analyze calendar "$SCHEDULE" >/dev/null || die "SCHEDULE is not a systemd calendar expression"
+    chown "root:$(id -gn "$RUN_AS")" "$config"
+    chmod 640 "$config"
+    [[ "$self" -ef /usr/local/bin/dbbackup ]] || install -m 755 "$self" /usr/local/bin/dbbackup
+
+    cat >"$unit.service" <<UNIT
+[Unit]
+Description=Database backup: $job
+Wants=network-online.target
+After=network-online.target remote-fs.target postgresql.service mysql.service mariadb.service
+
+[Service]
+Type=oneshot
+User=$RUN_AS
+ExecStart=/usr/local/bin/dbbackup backup $job
+StateDirectory=dbbackup/$job
+TimeoutStartSec=6h
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UNIT
+    cat >"$unit.timer" <<UNIT
+[Unit]
+Description=Schedule of the database backup: $job
+
+[Timer]
+OnCalendar=$SCHEDULE
+RandomizedDelaySec=5m
+Persistent=yes
+
+[Install]
+WantedBy=timers.target
+UNIT
+    systemctl daemon-reload
+    systemctl enable --quiet "dbbackup-$job.timer"
+    systemctl restart "dbbackup-$job.timer"
+    systemctl list-timers --no-pager "dbbackup-$job.timer"
+    echo "Test it now: sudo systemctl start dbbackup-$job && journalctl -u dbbackup-$job"
+}
+
+self="$(readlink -f -- "${BASH_SOURCE[0]}")"
+arguments=("$@")
+apply=false
+safety_copy=true
+words=()
+for argument in "$@"; do
+    case "$argument" in
+        -h | --help) show_help; exit 0 ;;
+        --apply) apply=true ;;
+        --no-safety-copy) safety_copy=false ;;
+        *) words+=("$argument") ;;
+    esac
+done
+action="${words[0]:-}"
+job="${words[1]:-}"
+case "$action:${#words[@]}" in
+    restore:[23]) ;;
+    init:2 | backup:2 | list:2 | drain:2 | ready:2 | install:2)
+        ((${#arguments[@]} == 2)) || { show_help >&2; exit 2; }
+        ;;
+    *) show_help >&2; exit 2 ;;
+esac
+[[ "$job" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || die "a job name has only letters, digits, - and _"
+
+[[ "$action" != init ]] || { init_job; exit; }
+load_job
+if ((EUID == 0)); then
+    id -- "$RUN_AS" >/dev/null || die "RUN_AS is not a user"
+    install -d -m 755 -o "$RUN_AS" "$state"
+    [[ "$action" != install ]] || { install_job; exit; }
+    # Do the same as the service does, with the same rights. runuser would stay as
+    # the parent and kill this script before it can return a drained node.
+    [[ "$RUN_AS" == root ]] || exec setpriv --reuid="$RUN_AS" --regid="$(id -g "$RUN_AS")" --init-groups \
+        env HOME="$(getent passwd "$RUN_AS" | cut -d: -f6)" "$self" "${arguments[@]}"
+fi
+[[ "$action" != install ]] || die "install needs root: sudo $self install $job"
+mkdir -p "$state"
+
+if [[ "$action" == drain || "$action" == ready ]]; then
+    configure_engine
+    lock_job
+    "$action"
+    exit
+fi
+
+configure_engine
+configure_storage
+check_mounts
+name_pattern="[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9-]+\\.${extension//./\\.}"
+if [[ "$action" == list ]]; then
+    list_backups ""
+    list_backups pre-restore/ 2>/dev/null | sed 's|^|pre-restore/|'
+    exit
+fi
+
+umask 077
+phase=""
+work="$(mktemp -d "${TMPDIR:-/var/tmp}/dbbackup.XXXXXX")"
+trap finish EXIT
+if [[ "$action" == restore ]]; then
+    restore_job "${words[2]:-latest}"
+else
+    lock_job
+    [[ ! -e "$state/drain" ]] || die "this node is drained, so its data may be incomplete; no backup was made"
+    store_backup ""
+fi

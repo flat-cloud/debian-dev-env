@@ -173,6 +173,45 @@ If a connection fails:
 
   Do not start it with `sudo tailscaled >/var/log/tailscaled.log`: your own shell opens the log file, not root, so it fails with "Permission denied".
 
+### Database and volume backups: `dbbackup`
+
+`dbbackup` backs up PostgreSQL, MySQL/MariaDB, SQLite, mounted volumes, or anything with a dump command. It stores the backups in Amazon S3, Cloudflare R2, Google Cloud Storage, Google Drive, any S3-compatible address, or any other rclone remote or path. It needs `rclone` and the client tools of the database.
+
+```bash
+sudo ~/.local/bin/dbbackup init app       # Create /etc/dbbackup/app.conf; every setting is explained in it
+sudo ~/.local/bin/dbbackup install app    # Copy the tool to /usr/local/bin and schedule it with systemd
+sudo systemctl start dbbackup-app         # Back up now
+sudo dbbackup list app
+sudo dbbackup restore app                 # Preview
+sudo dbbackup restore --apply app         # Restore the latest backup, or add a name from the list
+```
+
+One job covers one database or one set of volumes. Create more jobs for more sources or destinations. Cloud Shell has no systemd: there, use the tool without `sudo` and start `dbbackup backup app` yourself.
+
+A volume that is not mounted looks like an empty directory. List the volumes of the source and the destination in `MOUNTS`, and the job fails instead of storing an empty backup. `ENGINE=files` is not safe for the files of a running database; use the engine of that database.
+
+**Restore behind a load balancer.** The backup is downloaded and tested first, so a damaged one never takes the node out. Then the node is drained, a safety copy of the current data goes to `pre-restore/`, the backup is restored, and the node returns after `CHECK_COMMAND` succeeds. If you stop it before the restore itself starts, the node returns unchanged. If the restore or the check fails, the node stays drained and its scheduled backups fail on purpose, so that broken data never replaces good backups. Restore again, or repair it and run `sudo dbbackup ready app`.
+
+While the node is drained, the file `/var/lib/dbbackup/app/drain` exists. Let the health check of your load balancer read it. With Nginx:
+
+```nginx
+location = /healthz {
+    if (-f /var/lib/dbbackup/app/drain) { return 503; }
+    return 200;
+}
+```
+
+Set `DRAIN_SECONDS` longer than the load balancer needs to notice this. For a load balancer with an API, such as HAProxy, set `DRAIN_COMMAND` and `READY_COMMAND`. To add a new node, drain it before it joins: `sudo dbbackup drain app`, then `sudo dbbackup restore --apply --no-safety-copy app`. If several nodes share one database, `DRAIN_COMMAND` must drain all of them, and only one node needs the schedule.
+
+Limits:
+
+- The database itself must exist before a restore. PostgreSQL roles are not in the backup; create them first, or set `RESTORE_OPTIONS=(--no-owner --no-privileges)`.
+- MySQL triggers, views and routines keep their owner (`DEFINER`). Restore them as that account or as an administrator; any other account fails halfway.
+- Links in `DIRECTORIES` are stored as links, without the data that they point to.
+- Tables and files that were created after the backup stay. Foreign keys and views that depend on a restored PostgreSQL table are removed from them.
+- A failed PostgreSQL restore changes nothing. MySQL and `files` restores can stop halfway; the safety copy is the way back.
+- Each run needs free space for one compressed backup in `/var/tmp`, or in `TMPDIR` if the config sets it.
+
 ### Development checks
 
 Run the syntax checks and all tests, in parallel, before you commit. They need no network and never touch your real home directory or Docker:

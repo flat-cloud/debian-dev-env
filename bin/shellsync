@@ -1,15 +1,36 @@
 #!/usr/bin/env bash
-# Copy files between Cloud Shell instances with rsync over (Tailscale) SSH.
+# Copy files between Cloud Shell instances with rsync over (Tailscale) SSH, or move
+# a whole working environment to another instance.
 
 set -euo pipefail
 
 show_help() {
     cat <<'HELP'
-Usage: shellsync [--apply] SOURCE DEST [rsync options]
+Usage: shellsync join NAME [install.sh options]
+       shellsync setup [--apply] [--logins] [--no-projects] user@host [PATH...]
+       shellsync [--apply] SOURCE DEST [rsync options]
        shellsync [--apply] --claude-sessions user@host
 
-Previews the transfer; pass --apply to copy. One side may be user@host:path.
-As with rsync, a trailing slash on SOURCE copies its contents.
+Previews the transfer; pass --apply to copy.
+
+join prepares a new instance: it installs this environment and logs in to
+Tailscale as NAME. Run it there first.
+
+setup makes the other instance continue where this one is. It copies programs,
+profiles (Claude Code, Codex, Gemini, Antigravity, Git, shell history), Claude
+sessions and projects, and adapts paths to the other home directory. Run it again
+at any time, from either side: it sends only changes. Newer files there stay, and
+settings and histories are merged. A project that exists there is updated, with
+its deletions, only if it came from here and nothing changed in it there. PATH
+adds more profiles, such as ~/.config/nvim.
+  --logins       Also copy logins and SSH keys that are missing there. Whoever
+                 controls the other instance can then use these accounts.
+  --no-projects  Leave out the project directories
+Projects are copied with their .env files. Shell history and transcripts contain
+everything that was typed, pasted or printed.
+
+Plain copies: one side may be user@host:path. As with rsync, a trailing slash on
+SOURCE copies its contents.
 
   shellsync ~/work/app/ me@shell-two:work/app/            # preview push
   shellsync --apply ~/work/app/ me@shell-two:work/app/    # push
@@ -19,58 +40,218 @@ Never deletes files, and never overwrites a file that is newer at DEST.
 Skips .git, node_modules, .venv, .next, and links that point outside SOURCE,
 such as nodetmp links into /tmp. To include one: SOURCE DEST --include=.git
 
---claude-sessions pushes Claude Code sessions and project memory from
-~/.claude, ~/.claude1 and ~/.claude2. It renames the session folders to match
-the other home directory so /resume finds them. Logins are not copied, but
-transcripts contain everything that was pasted or printed in a session.
+--claude-sessions pushes only Claude Code sessions and project memory. It renames
+the session folders to match the other home directory so /resume finds them.
+Transcripts contain everything that was pasted or printed in a session.
 HELP
 }
 
-dry_run=(--dry-run)
-case "${1:-}" in
-    -h|--help) show_help; exit 0 ;;
-    --apply) dry_run=(); shift ;;
-esac
-sessions_host=""
-if [[ "${1:-}" == --claude-sessions && $# -eq 2 && "$2" != -* && "$2" != *:* ]]; then
-    sessions_host="$2"
-elif [[ $# -lt 2 || "$1" == -* || "$2" == -* ]]; then
+usage() {
     show_help >&2
     exit 2
-fi
-command -v rsync >/dev/null 2>&1 || {
-    echo "shellsync: rsync is missing; run: sudo apt-get install -y rsync" >&2
+}
+
+die() {
+    echo "shellsync: $*" >&2
     exit 1
 }
 
-copy() {
-    local source_path="$1" destination="$2"
+join_tailnet() {
+    local name="$1" repository
+    shift
+    [[ "$name" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "NAME must have only lower-case letters, digits and -"
+    repository="$(dirname -- "$self")/.."
+    if [[ -x "$repository/install.sh" ]]; then
+        "$repository/install.sh" "$@"
+    fi
+    command -v tailscale >/dev/null 2>&1 || die "tailscale is missing; run install.sh of this repository"
+    if tailscale status >/dev/null 2>&1; then
+        sudo tailscale set --ssh --hostname="$name"
+    else
+        echo "Open the link to add this instance to your tailnet"
+        # The operator is set by ~/.customize_environment; `up` wants it repeated.
+        sudo tailscale up --ssh --hostname="$name" --operator="$(id -un)"
+    fi
+    echo "Ready. On the other instance, run: shellsync setup $(id -un)@$name"
+}
+
+self="$(readlink -f -- "${BASH_SOURCE[0]}")"
+mode=copy
+dry_run=(--dry-run)
+options=()
+case "${1:-}" in
+    -h|--help) show_help; exit 0 ;;
+    join)
+        [[ $# -ge 2 ]] || usage
+        shift
+        join_tailnet "$@"
+        exit
+        ;;
+    setup)
+        mode=setup
+        shift
+        while [[ "${1:-}" == --* ]]; do
+            case "$1" in
+                --apply) dry_run=() ;;
+                --logins | --no-projects) options+=("$1") ;;
+                *) usage ;;
+            esac
+            shift
+        done
+        [[ $# -ge 1 && "$1" != -* && "$1" != *:* ]] || usage
+        ;;
+    --apply) dry_run=(); shift ;;
+esac
+if [[ "$mode" == copy && "${1:-}" == --claude-sessions && $# -eq 2 && "$2" != -* && "$2" != *:* ]]; then
+    mode=sessions
+    options=(--sessions-only)
+    shift
+elif [[ "$mode" == copy ]] && [[ $# -lt 2 || "$1" == -* || "$2" == -* ]]; then
+    usage
+fi
+command -v rsync >/dev/null 2>&1 || die "rsync is missing; run: sudo apt-get install -y rsync"
+
+if [[ "$mode" == copy ]]; then
+    source_path="$1" destination="$2"
     shift 2
     # Caller options come first because rsync uses the first matching filter.
     rsync -azi --update --partial --mkpath --safe-links --protect-args "${dry_run[@]}" "$@" \
         --exclude=.git --exclude=node_modules --exclude=.venv --exclude=.next \
         -- "$source_path" "$destination"
+    [[ "${#dry_run[@]}" -eq 0 ]] || echo "Preview only; nothing copied. Add --apply to copy."
+    exit
+fi
+
+host="$1"
+shift
+for path in "$@"; do
+    path="$(realpath -ms -- "$path")"
+    relative="${path#"$HOME"/}"
+    [[ "$path" == "$HOME"/?* && -e "$path" ]] || die "$path is not in your home directory"
+    [[ "$relative" == .* || ("$relative" != */* && ! -d "$path") ]] || die "$path belongs to a project; setup copies projects already"
+    options+=("$relative")
+done
+helper="$(dirname -- "$self")/../lib/shellsync-profiles.py"
+[[ -f "$helper" ]] || helper="$(dirname -- "$self")/../lib/cloudshell-env/shellsync-profiles.py"
+[[ -f "$helper" ]] || die "shellsync-profiles.py is missing; run install.sh again"
+
+# One connection for everything. A short path, because sockets need one.
+work="$(mktemp -d /tmp/shellsync.XXXXXX)"
+ssh_options=(-o ControlMaster=auto -o "ControlPath=$work/ssh" -o ControlPersist=60)
+export RSYNC_RSH="ssh ${ssh_options[*]}"
+finish() {
+    [[ ! -S "$work/ssh" ]] || ssh "${ssh_options[@]}" -O exit "$host" 2>/dev/null || true
+    rm -rf -- "$work"
+}
+trap finish EXIT
+# Runs a script without single quotes there, whatever the login shell is.
+remote() {
+    # shellcheck disable=SC2029
+    ssh "${ssh_options[@]}" "$host" "sh -c '$1'"
 }
 
-if [[ -n "$sessions_host" ]]; then
-    # Claude Code names session folders after the project path, with every
-    # character other than letters and digits replaced by a dash.
-    remote_home="$(ssh -n "$sessions_host" 'printf %s "$HOME"')"
-    [[ "$remote_home" == /* ]] || { echo "shellsync: cannot read the home directory on $sessions_host" >&2; exit 1; }
-    local_prefix="${HOME//[^a-zA-Z0-9]/-}"
-    remote_prefix="${remote_home//[^a-zA-Z0-9]/-}"
-    for folder in "$HOME"/.claude{,1,2}/projects/*/; do
-        [[ -d "$folder" ]] || continue
-        relative="${folder#"$HOME"/}"
-        name="$(basename -- "$folder")"
-        case "$name" in
-            "$local_prefix"|"$local_prefix"-*) name="$remote_prefix${name#"$local_prefix"}" ;;
-        esac
-        target="${relative%%/*}/projects/$name/"
-        echo "$relative -> $target"
-        copy "$folder" "$sessions_host:$target"
-    done
-else
-    copy "$@"
+mkdir "$work/remote"
+# shellcheck disable=SC2016
+facts="$(remote 'printf "%s\n" "$HOME"; df -Pk "$HOME" | awk "NR == 2 { print \$4 }"; command -v rsync || echo none' </dev/null)" || \
+    die "cannot connect to $host"
+{ read -r remote_home; read -r free_space; read -r remote_rsync; } <<<"$facts"
+[[ "$remote_home" == /* && "$free_space" =~ ^[0-9]+$ ]] || die "cannot read the home directory on $host"
+[[ "$remote_rsync" != none ]] || die "$host is not ready; run there first: shellsync join NAME"
+
+# What the profiles there have already.
+remote 'cd && find .claude* .codex .gemini .copilot .autohand -type f -printf "%T@ %s %p\0" 2>/dev/null; true' </dev/null >"$work/remote/there"
+if [[ "$mode" == setup ]]; then
+    # Programs and projects there, and the files to merge with.
+    remote 'cd && find .local/bin ./* -maxdepth 1 2>/dev/null; true' </dev/null >"$work/remote/present"
+    # shellcheck disable=SC2016
+    python3 "$helper" --merged | remote 'cd && { while IFS= read -r file; do [ ! -f "$file" ] || echo "$file"; done
+        find .local/state/shellsync -name .ids 2>/dev/null; } | tar -cf - -T -' | tar -xf - -C "$work/remote"
+    # Projects with a file that is newer than their last transfer. Git rewrites
+    # its index and FETCH_HEAD without a change by the user.
+    # shellcheck disable=SC2016
+    changed='cd && cd .local/state/shellsync 2>/dev/null || exit 0
+        find . -name .ids | while IFS= read -r ids; do
+            name="${ids#./}"; name="${name%/.ids}"
+            [ -z "$(find "$HOME/$name" \( -name node_modules -o -name .venv -o -name .next -o -name __pycache__ -o -name ".~tmp~" \) -prune \
+                -o -type f ! -path "*/.git/*index" ! -name FETCH_HEAD -newercm "$ids" -print -quit 2>/dev/null)" ] || echo "$name"
+        done'
+    remote "$changed" </dev/null >"$work/remote/changed-there"
+    sh -c "$changed" >"$work/remote/changed-here"
 fi
-[[ "${#dry_run[@]}" -eq 0 ]] || echo "Preview only; nothing copied. Add --apply to copy."
+python3 "$helper" "$HOME" "$remote_home" "$work/stage" "$work/remote" "${options[@]}"
+
+shopt -s nullglob
+# send PART DIRECTORY RSYNC_OPTION... sends the contents of a part of the stage to a
+# directory in the home there, and leaves the permissions of that directory alone.
+send() {
+    local part="$1" directory="$2" entries
+    shift 2
+    entries=("$work/stage/$part"/{,.[!.],..?}*)
+    [[ "${#entries[@]}" -gt 0 ]] || return 0
+    rsync -rptz --omit-dir-times --partial --mkpath --protect-args "$@" -- "${entries[@]}" "$host:$directory"
+}
+# -x leaves out dependencies that nodetmp mounts from /tmp.
+send_projects() {
+    local kind="$1" directory="$2"
+    shift 2
+    [[ -s "$work/stage/projects-$kind" ]] || return 0
+    rsync -rlptxz --partial --mkpath --safe-links --protect-args --info=symsafe0,nonreg0 "$@" \
+        --from0 --files-from="$work/stage/projects-$kind" --exclude-from="$work/stage/pointers" --exclude='.git/*.lock' \
+        --exclude=node_modules --exclude=.venv --exclude=.next --exclude=__pycache__ "$HOME/" "$host:$directory"
+}
+# A new project appears only when it is complete. An update replaces its files at
+# the end, and may delete, because nothing has changed there since the last one.
+partial=.shellsync-partial/
+update=(--delay-updates --delete-delay)
+
+if [[ "$mode" == sessions ]]; then
+    send files "" -Li --update "${dry_run[@]}"
+    [[ "${#dry_run[@]}" -eq 0 ]] || echo "Preview only; nothing copied. Add --apply to copy."
+    exit
+fi
+
+# Count first, so that a full disk does not stop the work halfway.
+total=0
+count() {
+    local label="$1" stats files bytes
+    shift
+    stats="$("$@" --dry-run --stats --no-human-readable)"
+    files="$(sed -n 's/^Number of regular files transferred: //p' <<<"$stats")"
+    bytes="$(sed -n 's/^Total transferred file size: \([0-9]*\).*/\1/p' <<<"$stats")"
+    total=$((total + ${bytes:-0}))
+    printf '  %-22s %6d files  %6d MB\n' "$label" "${files:-0}" "$((${bytes:-0} / 1000000))"
+}
+echo "From $HOME to $host:$remote_home"
+count "Programs and logins" send new "" -L --ignore-existing
+count "Profiles and sessions" send files "" -L --update
+count "New projects" send_projects new "$partial"
+count "Changed projects" send_projects update "" "${update[@]}"
+sed 's/^/  /' "$work/stage/notes"
+# Keep 200 MB free there.
+[[ $((total / 1024 + 204800)) -lt "$free_space" ]] || \
+    die "$host has only $((free_space / 1024)) MB free; free some space there, or use --no-projects"
+if [[ "${#dry_run[@]}" -gt 0 ]]; then
+    echo "Preview only; nothing copied. Add --apply to copy."
+    exit
+fi
+
+send new "" -L --ignore-existing
+send new-links "" -l --ignore-existing
+send files "" -L --update
+send files-links "" -l --ignore-existing
+if [[ -s "$work/stage/projects-new" || -s "$work/stage/projects-update" ]]; then
+    send_projects new "$partial"
+    send pointers-new "$partial"
+    send_projects update "" "${update[@]}"
+    send pointers-update ""
+    # This side first: if the next step fails, the next run sends the project again.
+    rsync -rt --omit-dir-times "$work/stage/state/" "$HOME/"
+    send state "" --no-times --ignore-times
+    # shellcheck disable=SC2016
+    tr '\0' '\n' <"$work/stage/projects-new" | remote 'cd && while IFS= read -r name; do
+            mkdir -p "$(dirname "$name")" && mv -nT -- ".shellsync-partial/$name" "$name"
+            [ ! -e ".shellsync-partial/$name" ] || echo "Not replaced: ~/$name. The copy is in ~/.shellsync-partial" >&2
+        done
+        [ ! -d .shellsync-partial ] || find .shellsync-partial -depth -type d -empty -delete'
+fi
+echo "Done. Before you continue there, close the programs here and run this command again: it sends the last changes."

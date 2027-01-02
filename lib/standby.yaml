@@ -1,0 +1,269 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Standby of a web app, for when its primary server fails. Deployed by bin/standby.
+
+Parameters:
+  Mode: {Type: String, AllowedValues: [lambda, fargate]}
+  Domain: {Type: String}
+  HostedZoneId: {Type: String}
+  PrimaryIp: {Type: String}
+  HealthProtocol: {Type: String, AllowedValues: [HTTPS, HTTP]}
+  HealthPort: {Type: Number}
+  HealthPath: {Type: String}
+  HealthInterval: {Type: Number, AllowedValues: [10, 30]}
+  Image: {Type: String}
+  Architecture: {Type: String, AllowedValues: [x86_64, arm64]}
+  AppPort: {Type: Number}
+  AppPath: {Type: String}
+  Memory: {Type: Number}
+  Cpu: {Type: Number}
+  TableArns: {Type: CommaDelimitedList, Default: ""}
+  PolicyArns: {Type: CommaDelimitedList, Default: ""}
+  VpcId: {Type: String}
+  SubnetIds: {Type: CommaDelimitedList}
+
+Conditions:
+  Lambda: !Equals [!Ref Mode, lambda]
+  Fargate: !Equals [!Ref Mode, fargate]
+  Https: !Equals [!Ref HealthProtocol, HTTPS]
+  Arm: !Equals [!Ref Architecture, arm64]
+  Tables: !Not [!Equals [!Join ["", !Ref TableArns], ""]]
+  Policies: !Not [!Equals [!Join ["", !Ref PolicyArns], ""]]
+
+Resources:
+  # The address, not the name: the name points to the standby during an outage,
+  # and the check would then call the primary healthy.
+  HealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Properties:
+      HealthCheckConfig:
+        Type: !Ref HealthProtocol
+        IPAddress: !Ref PrimaryIp
+        FullyQualifiedDomainName: !Ref Domain
+        Port: !Ref HealthPort
+        EnableSNI: !If [Https, true, !Ref AWS::NoValue]
+        ResourcePath: !Ref HealthPath
+        RequestInterval: !Ref HealthInterval
+        FailureThreshold: 3
+      HealthCheckTags: [{Key: Name, Value: !Sub "${Domain} primary"}]
+
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref Domain
+      ValidationMethod: DNS
+      DomainValidationOptions: [{DomainName: !Ref Domain, HostedZoneId: !Ref HostedZoneId}]
+
+  Logs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties: {RetentionInDays: 30}
+
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: !If [Lambda, lambda.amazonaws.com, ecs-tasks.amazonaws.com]}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: !If [Policies, !Ref PolicyArns, !Ref AWS::NoValue]
+      Policies:
+        - PolicyName: logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !GetAtt Logs.Arn}
+  TablePolicy:
+    Type: AWS::IAM::Policy
+    Condition: Tables
+    Properties:
+      PolicyName: tables
+      Roles: [!Ref AppRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:BatchGetItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:ConditionCheckItem
+              - dynamodb:DeleteItem
+              - dynamodb:DescribeTable
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:Query
+              - dynamodb:Scan
+              - dynamodb:UpdateItem
+            Resource: !Ref TableArns
+
+  # Lambda behind API Gateway: no cost while it is idle.
+  Function:
+    Type: AWS::Lambda::Function
+    Condition: Lambda
+    Properties:
+      PackageType: Image
+      Code: {ImageUri: !Ref Image}
+      Role: !GetAtt AppRole.Arn
+      Architectures: [!Ref Architecture]
+      MemorySize: !Ref Memory
+      Timeout: 30
+      LoggingConfig: {LogGroup: !Ref Logs}
+      Environment:
+        Variables: {}
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Condition: Lambda
+    Properties:
+      Name: !Ref AWS::StackName
+      ProtocolType: HTTP
+      DisableExecuteApiEndpoint: true
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Condition: Lambda
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Function.Arn
+      PayloadFormatVersion: "2.0"
+  Route:
+    Type: AWS::ApiGatewayV2::Route
+    Condition: Lambda
+    Properties: {ApiId: !Ref Api, RouteKey: $default, Target: !Sub "integrations/${Integration}"}
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Condition: Lambda
+    Properties: {ApiId: !Ref Api, StageName: $default, AutoDeploy: true}
+  ApiPermission:
+    Type: AWS::Lambda::Permission
+    Condition: Lambda
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Function
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*"
+  ApiDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Condition: Lambda
+    Properties:
+      DomainName: !Ref Domain
+      DomainNameConfigurations:
+        - {CertificateArn: !Ref Certificate, EndpointType: REGIONAL, SecurityPolicy: TLS_1_2}
+  ApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Condition: Lambda
+    Properties: {ApiId: !Ref Api, DomainName: !Ref ApiDomain, Stage: !Ref Stage}
+
+  # ECS service that waits at 0 tasks. The load balancer is always paid for.
+  BalancerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Fargate
+    Properties:
+      GroupDescription: Standby load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+  TaskGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Fargate
+    Properties:
+      GroupDescription: Standby tasks
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: !Ref AppPort, ToPort: !Ref AppPort, SourceSecurityGroupId: !GetAtt BalancerGroup.GroupId}
+  Balancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: Fargate
+    Properties:
+      Scheme: internet-facing
+      Subnets: !Ref SubnetIds
+      SecurityGroups: [!GetAtt BalancerGroup.GroupId]
+  Targets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: Fargate
+    Properties:
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: !Ref AppPort
+      HealthCheckPath: !Ref AppPath
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      Matcher: {HttpCode: 200-399}
+      TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: "30"}]
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: Fargate
+    Properties:
+      LoadBalancerArn: !Ref Balancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{CertificateArn: !Ref Certificate}]
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref Targets}]
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: Fargate
+    Properties:
+      LoadBalancerArn: !Ref Balancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{Type: redirect, RedirectConfig: {Protocol: HTTPS, Port: "443", StatusCode: HTTP_301}}]
+  StartRole:
+    Type: AWS::IAM::Role
+    Condition: Fargate
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"]
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Condition: Fargate
+  Task:
+    Type: AWS::ECS::TaskDefinition
+    Condition: Fargate
+    Properties:
+      Family: !Ref AWS::StackName
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref Cpu
+      Memory: !Ref Memory
+      RuntimePlatform: {OperatingSystemFamily: LINUX, CpuArchitecture: !If [Arm, ARM64, X86_64]}
+      ExecutionRoleArn: !GetAtt StartRole.Arn
+      TaskRoleArn: !GetAtt AppRole.Arn
+      ContainerDefinitions:
+        - Name: app
+          Image: !Ref Image
+          PortMappings: [{ContainerPort: !Ref AppPort}]
+          Environment: []
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: app}
+  # Without DesiredCount, the first deployment starts one task, which proves that
+  # the app works, and later ones keep the current count, also during an outage.
+  Service:
+    Type: AWS::ECS::Service
+    Condition: Fargate
+    DependsOn: HttpsListener
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref Task
+      LaunchType: FARGATE
+      HealthCheckGracePeriodSeconds: 120
+      DeploymentConfiguration: {DeploymentCircuitBreaker: {Enable: true, Rollback: true}}
+      LoadBalancers: [{ContainerName: app, ContainerPort: !Ref AppPort, TargetGroupArn: !Ref Targets}]
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!GetAtt TaskGroup.GroupId]
+          AssignPublicIp: ENABLED
+
+Outputs:
+  HealthCheckId: {Value: !Ref HealthCheck}
+  StandbyName: {Value: !If [Lambda, !GetAtt ApiDomain.RegionalDomainName, !GetAtt Balancer.DNSName]}
+  StandbyZone: {Value: !If [Lambda, !GetAtt ApiDomain.RegionalHostedZoneId, !GetAtt Balancer.CanonicalHostedZoneID]}
+  Cluster: {Condition: Fargate, Value: !Ref Cluster}
+  Service: {Condition: Fargate, Value: !GetAtt Service.Name}

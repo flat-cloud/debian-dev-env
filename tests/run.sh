@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 bash -n install.sh
-for file in bin/nodetmp bin/shellsync bin/dbbackup claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment \
+for file in bin/nodetmp bin/shellsync bin/dbbackup bin/standby claude/skills/cloudshell/scripts/worktrees.sh dotfiles/.customize_environment \
     dotfiles/nodetmp-auto.sh lib/*.sh scripts/*.sh tests/*.sh; do
     bash -n "$file"
 done

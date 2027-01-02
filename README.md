@@ -212,6 +212,44 @@ Limits:
 - A failed PostgreSQL restore changes nothing. MySQL and `files` restores can stop halfway; the safety copy is the way back.
 - Each run needs free space for one compressed backup in `/var/tmp`, or in `TMPDIR` if the config sets it.
 
+### Serverless standby on AWS: `standby`
+
+`standby` keeps a second copy of a web app on AWS for when its primary server fails. Amazon Route 53 checks the primary server and sends visitors to the copy during an outage, then back again when the server recovers. The primary server can be at any provider.
+
+The app must keep its state in DynamoDB, or in another service that both copies can reach. The standby has no disk that lasts, and the database on a failed server is out of reach.
+
+You need the [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) with a login, Docker, and a domain whose DNS is in Route 53. A delegated subdomain is enough.
+
+```bash
+standby init app                # Create ~/.config/standby/app.conf; every setting is explained in it
+standby deploy app              # Build the standby and send it a test request; no traffic moves
+standby activate app            # Preview the DNS changes
+standby activate --apply app    # Turn on DNS failover
+standby failover app            # Test it: move the visitors to the standby
+standby failback app            # And return them
+standby status app
+```
+
+`deploy` takes your image or Dockerfile as it is and adds the [Lambda Web Adapter](https://github.com/awslabs/aws-lambda-web-adapter). It finds the DNS zone, and creates the certificate, the health check, and the rights to your tables. Run it again after each release of the app; otherwise an outage shows visitors the old version. `deactivate --apply` restores the earlier DNS records, and `remove --apply` then deletes everything that `deploy` created.
+
+| | `MODE=lambda` | `MODE=fargate` |
+|---|---|---|
+| Runs on | Lambda behind API Gateway | ECS, waiting at 0 tasks |
+| Ready after the failure is found | In seconds | In minutes, while the tasks start |
+| Cost while idle | Health check and a few hundred MB of images | The same, and a load balancer |
+| Use it for | Most web apps | WebSockets, requests over 30 seconds or 6 MB, background work |
+
+Route 53 finds a failure after three failed checks: 90 seconds, or 30 with `HEALTH_INTERVAL=10`. DNS caches add up to a minute. An HTTPS health check costs about $1 a month for a server on AWS and $2.75 elsewhere; the shorter interval adds $1 or $2 ([prices](https://aws.amazon.com/route53/pricing/), January 2027).
+
+**With `dbbackup`.** Set `HEALTH_PATH` to the path that returns 503 while the node is drained. A restore then sends the visitors to the standby by itself. Set `DRAIN_SECONDS=180`, so that they have moved before the restore starts. With `MODE=fargate`, run `standby failover app` before the restore and `standby failback app` after it, because the tasks need minutes to start.
+
+Limits:
+
+- If the firewall of the server limits who can connect, allow the [Route 53 health checkers](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/route-53-ip-addresses.html). `activate` refuses to continue while they cannot reach the server.
+- On Lambda, only `/tmp` is writable, and plain `http://` addresses do not work during an outage.
+- The standby has no IPv6 address, so `activate` removes an IPv6 record of the domain.
+- If the domain has CAA records, they must allow `amazon.com`, or the certificate is never issued.
+
 ### Development checks
 
 Run the syntax checks and all tests, in parallel, before you commit. They need no network and never touch your real home directory or Docker:

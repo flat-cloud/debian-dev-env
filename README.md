@@ -147,18 +147,53 @@ Tools which delete a mounted directory itself (rather than its contents) receive
 
 ### Transfers between instances: `shellsync`
 
-`shellsync` copies files between Cloud Shell instances with rsync over Tailscale SSH. Both instances must be awake, on the same tailnet, and have `rsync` installed. Once per instance, run `sudo tailscale up --ssh` to log in, then `tailscale set --hostname=<unique-name>`.
+`shellsync` connects Cloud Shell instances with rsync over Tailscale SSH. Both instances must be awake and on the same tailnet.
+
+#### Continue on a new instance
+
+On the new instance, install this environment and log in to Tailscale with a name of your choice. Open the link that it prints:
+
+```bash
+git clone https://github.com/flat-cloud/debian-dev-env.git ~/debian-dev-env
+~/debian-dev-env/bin/shellsync join shell-two -n    # -n: also install the agent tools
+```
+
+The last line of its output is the command for the old instance. Run it there, first as a preview:
+
+```bash
+shellsync setup USER@shell-two            # Preview: sizes, projects, logins left out
+shellsync setup --apply USER@shell-two    # Copy
+```
+
+Then close the programs on the old instance and run the second command again. It sends only the last changes, and you continue on the new one: `/resume` in Claude Code finds your sessions. To go back, run `shellsync setup` from the new instance.
+
+| What | How it arrives |
+| --- | --- |
+| Settings of Claude Code (`~/.claude`, `~/.claude1`, `~/.claude2`), Codex, Gemini, Antigravity, Copilot, Git, `gh` and `htop`, with skills, plugins and memory | Newer files win. JSON settings are merged, and paths are changed to the other home directory. |
+| Claude Code sessions, Codex and Gemini chats, Antigravity conversations | Newer files win. Databases are copied correctly while a program uses them. |
+| Shell and prompt history | Merged by time. |
+| Programs in `~/.local/bin` | Copied where they are missing. |
+| Projects: directories in your home, or one level below, such as `~/work/app` | Copied with Git history, worktrees, uncommitted work and `.env` files. Install dependencies again there. |
+| Logins and SSH keys | Only with `--logins`, and only where they are missing. |
+
+- **Projects that exist on both sides** are updated, including deletions, only if the copy there came from `shellsync setup` and nothing changed in it since. Otherwise the project stays as it is, and the output names it. To replace such a copy, move it away there first.
+- **Do not continue the same session or conversation on both sides.** The newer file wins as a whole.
+- **Logins**: without `--logins`, files such as `~/.claude/.credentials.json`, `~/.config/gh/hosts.yml` and `~/.ssh` stay here, and so do keys in the `env` and `headers` of JSON settings. The output lists them. Keys at other places are copied: in `.env` files and Git remotes of projects, in command arguments and URLs of MCP servers, in `~/.codex/config.toml`, in shell history and in transcripts. Use `setup` only between instances that you control. Some programs renew their login from time to time, which can end the copy on the other side; log in there again.
+- **Not copied**: caches, logs, dependencies, other hidden directories, and files directly in your home. Add more at the end of the command: `shellsync setup USER@shell-two ~/.config/nvim`. `~/.tailscale` is never copied, because it holds the machine's private identity.
+- Text inside transcripts and Antigravity databases keeps the old paths. This matters only if the home directories differ.
+
+#### Copy single directories
+
+Without `join`, run `sudo tailscale up --ssh` once per instance to log in, then `tailscale set --hostname=<unique-name>`, and install `rsync`.
 
 ```bash
 shellsync ~/work/app/ USER@shell-two:work/app/            # Preview
 shellsync --apply ~/work/app/ USER@shell-two:work/app/    # Copy
 shellsync --apply ~/work/ USER@shell-two:work/ --include=.git    # Copy with Git history
-shellsync --apply --claude-sessions USER@shell-two        # Copy Claude Code sessions
+shellsync --apply --claude-sessions USER@shell-two        # Copy only Claude Code sessions
 ```
 
-`--claude-sessions` copies sessions and project memory from `~/.claude`, `~/.claude1` and `~/.claude2`, and renames the session folders for the other home directory so `/resume` finds them. It does not copy logins, but transcripts contain everything that was pasted or printed in a session. To check a finished copy, run the same command without `--apply`: it lists only what is missing or older at the destination.
-
-It never deletes files or overwrites newer ones at the destination. It skips `.git`, `node_modules`, `.venv`, `.next`, and links that point outside the source, such as `nodetmp` links. Run `shellsync --help` for details. Never copy `~/.tailscale` between instances; it holds the machine's private identity.
+These commands never delete files or overwrite newer ones at the destination. They skip `.git`, `node_modules`, `.venv`, `.next`, and links that point outside the source, such as `nodetmp` links. `--claude-sessions` copies sessions and project memory and renames the session folders for the other home directory. It does not copy logins, but transcripts contain everything that was pasted or printed in a session. Run `shellsync --help` for details.
 
 If a connection fails:
 

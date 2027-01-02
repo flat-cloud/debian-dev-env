@@ -16,7 +16,7 @@ fail() {
 export HOME="$TEST_ROOT/home" NODETMP_STORE_DIR="$TEST_ROOT/store"
 unset GH_TOKEN GITHUB_TOKEN ZSH_CUSTOM
 mkdir -p "$HOME/project" "$HOME/external" "$TEST_ROOT/bin"
-printf '#!/bin/sh\nexit 0\n' >"$TEST_ROOT/bin/docker"
+printf '#!/bin/sh\nexit 0\n' | tee "$TEST_ROOT/bin/docker" >"$TEST_ROOT/bin/ssh"
 printf '#!/bin/sh\necho "$*" >>"%s/sudo-calls"\n' "$TEST_ROOT" >"$TEST_ROOT/bin/sudo"
 # A root test run must not install packages either.
 printf '#!/bin/sh\n[ "$*" = -u ] && echo 1000 || exec /usr/bin/id "$@"\n' >"$TEST_ROOT/bin/id"
@@ -29,7 +29,7 @@ done
 STUB
 chmod +x "$TEST_ROOT/bin/"*
 export PATH="$TEST_ROOT/bin:$PATH"
-for name in sudo id docker curl; do
+for name in sudo id docker curl ssh; do
     [[ "$(command -v "$name")" == "$TEST_ROOT/bin/$name" ]] || fail "$name is not stubbed"
 done
 
@@ -63,6 +63,7 @@ for name in .zshrc .customize_environment; do
     cmp -s "$REPO_ROOT/dotfiles/$name" "$HOME/$name" || fail "$name was not deployed"
 done
 [[ -x "$HOME/.local/bin/shellsync" ]] || fail "shellsync was not installed"
+[[ "$("$HOME/.local/bin/shellsync" setup me@two 2>&1)" != *"profiles.py is missing"* ]] || fail "the shellsync helper was not installed"
 [[ -x "$HOME/.local/bin/dbbackup" ]] || fail "dbbackup was not installed"
 "$HOME/.local/bin/standby" init web >/dev/null || fail "standby was not installed"
 [[ "$("$HOME/.local/bin/standby" status web 2>&1)" != *"templates are missing"* ]] || fail "the standby templates were not installed"

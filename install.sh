@@ -156,6 +156,7 @@ lib/nodetmp-mounts.sh .local/lib/cloudshell-env/nodetmp-mounts.sh
 lib/nodetmp-runtime.sh .local/lib/cloudshell-env/nodetmp-runtime.sh
 bin/nodetmp .local/bin/nodetmp
 bin/shellsync .local/bin/shellsync
+lib/shellsync-profiles.py .local/lib/cloudshell-env/shellsync-profiles.py
 bin/dbbackup .local/bin/dbbackup
 bin/standby .local/bin/standby
 lib/standby.yaml .local/lib/cloudshell-env/standby.yaml
@@ -278,6 +279,8 @@ bash "$SCRIPT_DIR/scripts/install-storage.sh" || \
 
 # Install shellsync for transfers between Cloud Shell instances
 if [ -f "$SCRIPT_DIR/bin/shellsync" ]; then
+    mkdir -p "$HOME_DIR/.local/lib/cloudshell-env"
+    cp "$SCRIPT_DIR/lib/shellsync-profiles.py" "$HOME_DIR/.local/lib/cloudshell-env/"
     cp "$SCRIPT_DIR/bin/shellsync" "$HOME_DIR/.local/bin/shellsync"
     chmod +x "$HOME_DIR/.local/bin/shellsync"
 fi

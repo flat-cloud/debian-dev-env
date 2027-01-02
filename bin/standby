@@ -1,0 +1,505 @@
+#!/usr/bin/env bash
+# Keep a serverless standby of a web app on AWS. Route 53 sends the traffic there
+# while the primary server fails, and back when it recovers.
+
+set -euo pipefail
+umask 077
+
+show_help() {
+    cat <<'HELP'
+Usage: standby init JOB                  Create a commented config file
+       standby deploy JOB                Build and test the standby; no traffic moves
+       standby activate [--apply] JOB    Turn on DNS failover for the domain
+       standby status JOB                Show the health, the traffic and the standby
+       standby check JOB                 Send a real request to the standby
+       standby failover JOB              Move the traffic to the standby now
+       standby failback JOB              Return the traffic to the primary server
+       standby deactivate [--apply] JOB  Restore the DNS records from before activate
+       standby remove [--apply] JOB      Delete the standby from AWS
+
+Reads ~/.config/standby/JOB.conf. Needs aws, docker, jq and curl, and a domain
+whose DNS is in Route 53. Run deploy again after every change of the app or the
+config. Commands with --apply only preview without it.
+HELP
+}
+
+show_template() {
+    cat <<'TEMPLATE'
+# standby job. Bash syntax: put values with spaces or $ in single quotes.
+
+# The name that visitors use. Its DNS zone must be in Route 53.
+DOMAIN=app.example.com
+# Fixed public address of the primary server, at any provider.
+PRIMARY_IP=203.0.113.10
+# AWS region of the standby: the region of your DynamoDB tables.
+REGION=us-east-1
+#AWS_PROFILE=default
+
+# The app: a container image, or the directory of its Dockerfile. The standby has
+# no disk that lasts; the app must keep its state in DynamoDB or another service.
+IMAGE=my-app:latest
+#BUILD_DIR=/home/me/work/app
+# The port that the app listens on, and a path that answers with 2xx or 3xx.
+APP_PORT=8080
+APP_PATH=/
+# Settings of the app. Keep secrets in AWS Secrets Manager and refer to them.
+#APP_ENV=(NODE_ENV=production 'API_KEY={{resolve:secretsmanager:my-app:SecretString:API_KEY}}')
+# DynamoDB tables that the app reads and writes.
+TABLES=()
+# More rights for the app, as IAM policy ARNs.
+#POLICIES=(arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess)
+
+# Health check of the primary server. With dbbackup, use the path that returns 503
+# while the node is drained.
+HEALTH_PATH=/
+#HEALTH_PROTOCOL=HTTPS
+#HEALTH_PORT=443
+# Seconds between checks: 30, or 10 for a faster failover at a higher price.
+#HEALTH_INTERVAL=30
+# Get an email when the primary fails and when it recovers.
+#ALERT_EMAIL=me@example.com
+
+# lambda costs nothing while idle and starts in seconds. Use fargate for an app that
+# needs WebSockets, requests over 30 seconds or 6 MB, or background work. It starts
+# in minutes, and its load balancer is always paid for.
+MODE=lambda
+#ARCHITECTURE=x86_64
+#MEMORY=1024
+# Only fargate: processor units, number of tasks, and network (default: the
+# default VPC).
+#CPU=512
+#COUNT=1
+#VPC_ID=vpc-...
+#SUBNET_IDS=(subnet-... subnet-...)
+TEMPLATE
+}
+
+ADAPTER=public.ecr.aws/awsguru/aws-lambda-adapter:1.1.0
+
+die() {
+    echo "standby: $*" >&2
+    exit 1
+}
+
+load_job() {
+    local owner mode name
+    config="${HOME:-}/.config/standby/$job.conf"
+    [[ -r "$config" ]] || die "no config for $job; create one: standby init $job"
+    # The config is code and can hold secrets.
+    read -r owner mode < <(stat -Lc '%u %a' "$config")
+    ((owner == EUID && (8#$mode & 8#077) == 0)) || die "$config must belong to you, and be private: chmod 600"
+
+    DOMAIN="" PRIMARY_IP="" REGION="" IMAGE="" BUILD_DIR="" APP_PORT=8080 APP_PATH=/ APP_ENV=() TABLES=() POLICIES=()
+    HEALTH_PATH=/ HEALTH_PROTOCOL=HTTPS HEALTH_PORT="" HEALTH_INTERVAL=30 ALERT_EMAIL="" MODE=lambda
+    ARCHITECTURE=x86_64 MEMORY=1024 CPU=512 COUNT=1 VPC_ID="" SUBNET_IDS=()
+    # shellcheck source=/dev/null
+    . "$config"
+    [[ -n "$HEALTH_PORT" ]] || { HEALTH_PORT=443; [[ "$HEALTH_PROTOCOL" == HTTPS ]] || HEALTH_PORT=80; }
+
+    [[ "$DOMAIN" =~ ^[a-z0-9.-]+\.[a-z]+$ ]] || die "DOMAIN must be a name such as app.example.com, in lower case"
+    [[ "$PRIMARY_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "PRIMARY_IP must be an IPv4 address"
+    [[ -n "$REGION" ]] || die "set REGION"
+    [[ "$MODE" == lambda || "$MODE" == fargate ]] || die "MODE must be lambda or fargate"
+    [[ "$APP_PATH" == /* && "$HEALTH_PATH" == /* ]] || die "APP_PATH and HEALTH_PATH must start with /"
+    [[ "$COUNT" =~ ^[1-9][0-9]*$ ]] || die "COUNT must be at least 1"
+    for name in "${APP_ENV[@]}"; do
+        [[ "$name" =~ ^[a-zA-Z][a-zA-Z0-9_]*= ]] || die "APP_ENV needs NAME=value, not ${name%%=*}"
+    done
+
+    [[ -z "${AWS_PROFILE:-}" ]] || export AWS_PROFILE
+    export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" AWS_DEFAULT_OUTPUT=json AWS_PAGER=""
+    for name in aws jq curl; do
+        command -v "$name" >/dev/null 2>&1 || die "$name is missing; see https://docs.aws.amazon.com/cli/ for aws, apt for the others"
+    done
+    stack="standby-$job"
+}
+
+find_zone() {
+    zone="$(aws route53 list-hosted-zones | jq -r --arg name "$DOMAIN." '
+        [.HostedZones[] | select(.Config.PrivateZone | not) | .Name as $zone
+            | select($name == $zone or ($name | endswith("." + $zone)))]
+        | max_by(.Name | length) | .Id // "" | sub("^/hostedzone/"; "")')"
+    [[ -n "$zone" ]] || die "no public Route 53 zone contains $DOMAIN; move its DNS, or delegate a subdomain, to Route 53 first"
+}
+
+# A zone that the registrar does not point to changes nothing for visitors.
+check_delegation() {
+    local details name public
+    command -v dig >/dev/null 2>&1 || { echo "Cannot check the name servers without dig"; return; }
+    details="$(aws route53 get-hosted-zone --id "$zone")"
+    name="$(jq -r .HostedZone.Name <<<"$details")"
+    public="$(dig +short NS "$name" | sed 's/\.$//' | sort)"
+    [[ "$public" == "$(jq -r '.DelegationSet.NameServers[]' <<<"$details" | sort)" ]] || \
+        die "the public name servers of ${name%.} are not those of its Route 53 zone: ${public:-none}"
+}
+
+stack_status() {
+    aws cloudformation describe-stacks --stack-name "$1" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NONE
+}
+
+read_outputs() {
+    local outputs
+    outputs="$(aws cloudformation describe-stacks --stack-name "$stack" 2>/dev/null)" || die "$job is not deployed; run: standby deploy $job"
+    output() { jq -r --arg key "$1" '[.Stacks[0].Outputs[]? | select(.OutputKey == $key).OutputValue][0] // ""' <<<"$outputs"; }
+    health_check="$(output HealthCheckId)"
+    standby_name="$(output StandbyName)"
+    standby_zone="$(output StandbyZone)"
+    cluster="$(output Cluster)"
+    service="$(output Service)"
+    [[ -n "$health_check" && -n "$standby_name" ]] || die "the deployment of $job is not complete; run: standby deploy $job"
+}
+
+# Build the image with the Lambda adapter, which other platforms ignore, and push it.
+push_image() {
+    local repository source tag
+    command -v docker >/dev/null 2>&1 || die "docker is missing"
+    source="$IMAGE"
+    if [[ -n "$BUILD_DIR" ]]; then
+        source="$stack-app"
+        docker build --platform "$platform" --tag "$source" "$BUILD_DIR"
+    fi
+    [[ -n "$source" ]] || die "set IMAGE or BUILD_DIR"
+    repository="$(aws ecr describe-repositories --repository-names "$stack" --query 'repositories[0].repositoryUri' --output text 2>/dev/null)" || \
+        repository="$(aws ecr create-repository --repository-name "$stack" --query repository.repositoryUri --output text)"
+    aws ecr put-lifecycle-policy --repository-name "$stack" --lifecycle-policy-text '{"rules": [{"rulePriority": 1,
+        "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 5}, "action": {"type": "expire"}}]}' >/dev/null
+    aws ecr get-login-password | docker login --username AWS --password-stdin "${repository%%/*}" >/dev/null 2>&1 || die "docker cannot log in to ECR"
+    tag="$(date -u +%Y%m%d%H%M%S)"
+    # Lambda rejects images with provenance records.
+    docker build --platform "$platform" --provenance=false --tag "$repository:$tag" - <<DOCKERFILE
+FROM $source
+COPY --from=$ADAPTER /lambda-adapter /opt/extensions/lambda-adapter
+DOCKERFILE
+    docker push --quiet "$repository:$tag"
+    image="$repository@$(aws ecr describe-images --repository-name "$stack" --image-ids "imageTag=$tag" \
+        --query 'imageDetails[0].imageDigest' --output text)"
+}
+
+# Write the template with the settings of the app filled in.
+write_template() {
+    local template variables
+    variables="$(jq -cn --arg port "$APP_PORT" --arg path "$APP_PATH" '$ARGS.positional
+        | map(index("=") as $i | {key: .[:$i], value: .[$i + 1:]}) | from_entries
+        | {PORT: $port, AWS_LWA_PORT: $port, AWS_LWA_READINESS_CHECK_PATH: $path} + .' --args -- "${APP_ENV[@]}")"
+    template="$(<"$templates/standby.yaml")"
+    template="${template/"Variables: {}"/"Variables: $variables"}"
+    template="${template/"Environment: []"/"Environment: $(jq -c 'to_entries | map({Name: .key, Value: .value})' <<<"$variables")"}"
+    printf '%s\n' "$template" >"$work/standby.yaml"
+}
+
+# deploy_stack NAME REGION TEMPLATE PARAMETER=VALUE...
+deploy_stack() {
+    local name="$1" region="$2" template="$3"
+    shift 3
+    # A failed first deployment leaves an empty stack that cannot be updated.
+    if [[ "$(AWS_REGION="$region" stack_status "$name")" == ROLLBACK_COMPLETE ]]; then
+        aws cloudformation delete-stack --region "$region" --stack-name "$name"
+        aws cloudformation wait stack-delete-complete --region "$region" --stack-name "$name"
+    fi
+    aws cloudformation deploy --region "$region" --stack-name "$name" --template-file "$template" \
+        --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset --parameter-overrides "$@" || {
+        aws cloudformation describe-stack-events --region "$region" --stack-name "$name" | jq -r '
+            .StackEvents[:50][] | select(.ResourceStatus | endswith("FAILED"))
+            | "  \(.LogicalResourceId): \(.ResourceStatusReason // "no reason")"' >&2 || true
+        die "the deployment failed; the reasons are above, the newest first"
+    }
+}
+
+find_network() {
+    if [[ -z "$VPC_ID" ]]; then
+        VPC_ID="$(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)"
+        [[ "$VPC_ID" == vpc-* ]] || die "there is no default VPC in $REGION; set VPC_ID and SUBNET_IDS"
+    fi
+    if ((${#SUBNET_IDS[@]} == 0)); then
+        mapfile -t SUBNET_IDS < <(aws ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC_ID" Name=default-for-az,Values=true |
+            jq -r '.Subnets[].SubnetId')
+    fi
+    ((${#SUBNET_IDS[@]} >= 2)) || die "a load balancer needs public subnets in two zones; set SUBNET_IDS"
+}
+
+join() {
+    local IFS=,
+    echo "$*"
+}
+
+deploy_job() {
+    local table arn tables=() policies=("${POLICIES[@]}")
+    aws sts get-caller-identity >/dev/null || die "AWS does not accept your login; run: aws configure"
+    find_zone
+    for table in "${TABLES[@]}"; do
+        arn="$(aws dynamodb describe-table --table-name "$table" --query Table.TableArn --output text)" || die "no table $table in $REGION"
+        tables+=("$arn" "$arn/index/*")
+    done
+    [[ "$MODE" != fargate ]] || find_network
+    platform=linux/amd64
+    [[ "$ARCHITECTURE" != arm64 ]] || platform=linux/arm64
+
+    push_image
+    write_template
+    echo "Deploying to AWS; the first time takes some minutes"
+    deploy_stack "$stack" "$REGION" "$work/standby.yaml" "Mode=$MODE" "Domain=$DOMAIN" "HostedZoneId=$zone" \
+        "PrimaryIp=$PRIMARY_IP" "HealthProtocol=$HEALTH_PROTOCOL" "HealthPort=$HEALTH_PORT" "HealthPath=$HEALTH_PATH" \
+        "HealthInterval=$HEALTH_INTERVAL" "Image=$image" "Architecture=$ARCHITECTURE" "AppPort=$APP_PORT" \
+        "AppPath=$APP_PATH" "Memory=$MEMORY" "Cpu=$CPU" "TableArns=$(join "${tables[@]}")" \
+        "PolicyArns=$(join "${policies[@]}")" "VpcId=$VPC_ID" "SubnetIds=$(join "${SUBNET_IDS[@]}")"
+    read_outputs
+    check_standby
+    if [[ -n "$ALERT_EMAIL" || -n "$service" ]]; then
+        deploy_stack "$stack-watch" us-east-1 "$templates/standby-watch.yaml" "Domain=$DOMAIN" "HealthCheckId=$health_check" \
+            "Email=$ALERT_EMAIL" "ServiceRegion=$REGION" "Cluster=$cluster" "Service=$service" "Count=$COUNT"
+    elif [[ "$(AWS_REGION=us-east-1 stack_status "$stack-watch")" != NONE ]]; then
+        aws cloudformation delete-stack --region us-east-1 --stack-name "$stack-watch"
+    fi
+    read_records
+    if [[ "$active" == true ]]; then
+        # The address of the standby changes with MODE.
+        change_records "$(activation)"
+        echo "The standby is updated"
+    else
+        echo "The standby works. Traffic is unchanged; next, run: standby activate $job"
+    fi
+}
+
+# Succeeds when the health checkers reach the primary server. Like Route 53, needs
+# more than 18% of them.
+primary_healthy() {
+    aws route53 get-health-check-status --health-check-id "$health_check" | jq -e '
+        [.HealthCheckObservations[].StatusReport.Status | startswith("Success")]
+        | length > 0 and (map(select(.)) | length) * 100 > length * 18' >/dev/null
+}
+
+forced() {
+    [[ "$(aws route53 get-health-check --health-check-id "$health_check" --query HealthCheck.HealthCheckConfig.Inverted --output text)" == True ]]
+}
+
+running_tasks() {
+    aws ecs describe-services --cluster "$cluster" --services "$service" --query "services[0].$1" --output text
+}
+
+scale() {
+    aws ecs update-service --cluster "$cluster" --service "$service" --desired-count "$1" >/dev/null
+}
+
+start_tasks() {
+    ((${1:-0} < COUNT)) || return 0
+    echo "Starting $COUNT task(s); this takes some minutes"
+    scale "$COUNT"
+    aws ecs wait services-stable --cluster "$cluster" --services "$service"
+}
+
+# Send a request for the domain to the standby, whatever DNS says.
+request_standby() {
+    local status
+    for _ in {1..12}; do
+        status="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 35 --connect-to "$DOMAIN:443:$standby_name:443" \
+            "https://$DOMAIN$APP_PATH" 2>"$work/curl")" || true
+        [[ ! "$status" =~ ^[23] ]] || { echo "The standby answers https://$DOMAIN$APP_PATH with status $status"; return; }
+        sleep "${STANDBY_RETRY_SECONDS:-5}"
+    done
+    [[ "$status" != 000 ]] || status="no answer: $(tail -n 1 "$work/curl")"
+    die "the standby does not work ($status); see: aws logs tail --region $REGION --log-group-name-prefix $stack"
+}
+
+check_standby() {
+    local desired
+    if [[ -n "$service" ]]; then
+        desired="$(running_tasks desiredCount)"
+        start_tasks "$desired"
+        # An outage during the test also needs the tasks.
+        stop_tasks=true
+    fi
+    request_standby
+    stop_idle_tasks
+}
+
+# Runs at every exit too, so that a failed test does not leave paid tasks running.
+stop_idle_tasks() {
+    [[ "$stop_tasks" == true ]] || return 0
+    stop_tasks=false
+    if primary_healthy && ! forced; then
+        scale 0
+    else
+        echo "The standby tasks keep running, because the primary server is not in use"
+    fi
+}
+
+finish() {
+    stop_idle_tasks || true
+    rm -rf -- "$work"
+}
+
+read_records() {
+    records="$(aws route53 list-resource-record-sets --hosted-zone-id "$zone" --query "ResourceRecordSets[?Name=='$DOMAIN.']" |
+        jq -c '[.[] | select(.Type == "A" or .Type == "AAAA" or .Type == "CNAME")]')"
+    active=false
+    ! jq -e 'any(.[]; .SetIdentifier == "standby-primary")' <<<"$records" >/dev/null || active=true
+    ! jq -e 'any(.[]; .SetIdentifier and (.SetIdentifier | startswith("standby-") | not))' <<<"$records" >/dev/null || \
+        die "$DOMAIN already uses another routing policy in Route 53; standby does not change it"
+}
+
+# One batch, which Route 53 applies completely or not at all.
+change_records() {
+    aws route53 change-resource-record-sets --hosted-zone-id "$zone" --change-batch "$1" >/dev/null
+}
+
+activation() {
+    jq -c --arg name "$DOMAIN." --arg ip "$PRIMARY_IP" --arg check "$health_check" --arg standby "$standby_name" --arg zone "$standby_zone" '
+        {Changes: ([.[] | select(.SetIdentifier | not) | {Action: "DELETE", ResourceRecordSet: .}] + [
+            {Action: "UPSERT", ResourceRecordSet: {Name: $name, Type: "A", SetIdentifier: "standby-primary", Failover: "PRIMARY",
+                TTL: 60, HealthCheckId: $check, ResourceRecords: [{Value: $ip}]}},
+            {Action: "UPSERT", ResourceRecordSet: {Name: $name, Type: "A", SetIdentifier: "standby-secondary", Failover: "SECONDARY",
+                AliasTarget: {DNSName: $standby, HostedZoneId: $zone, EvaluateTargetHealth: true}}}])}' <<<"$records"
+}
+
+show_changes() {
+    jq -r '.Changes[] | "  \(.Action) \(.ResourceRecordSet | "\(.Type) \(.Name) \(.Failover // "") "
+        + (if .AliasTarget then .AliasTarget.DNSName else [.ResourceRecords[].Value] | join(" ") end))"' <<<"$1"
+}
+
+preview() {
+    [[ "$apply" != true ]] || return 1
+    echo "Preview only; nothing changed. Add --apply to continue."
+}
+
+activate_job() {
+    local batch
+    read_records
+    check_delegation
+    for _ in {1..12}; do
+        ! primary_healthy || break
+        sleep "${STANDBY_RETRY_SECONDS:-5}"
+    done
+    primary_healthy || die "Route 53 cannot reach $HEALTH_PROTOCOL://$PRIMARY_IP:$HEALTH_PORT$HEALTH_PATH, so traffic would move at once; check the firewall and HEALTH_PATH"
+    batch="$(activation)"
+    echo "DNS changes for $DOMAIN:"
+    show_changes "$batch"
+    ! jq -e 'any(.[]; .Type == "AAAA")' <<<"$records" >/dev/null || echo "The IPv6 address goes, because its visitors would not fail over"
+    ! preview || return 0
+    if [[ "$active" != true ]]; then
+        mkdir -p "$state"
+        printf '%s\n' "$records" >"$state/records.json"
+    fi
+    change_records "$batch"
+    echo "DNS failover is on. Test it with: standby failover $job, then: standby failback $job"
+}
+
+deactivate_job() {
+    local batch saved
+    read_records
+    [[ "$active" == true ]] || die "DNS failover is not on for $DOMAIN"
+    saved="$(cat "$state/records.json" 2>/dev/null || echo '[]')"
+    batch="$(jq -c --arg name "$DOMAIN." --arg ip "$PRIMARY_IP" --argjson saved "$saved" '
+        (if $saved == [] then [{Name: $name, Type: "A", TTL: 300, ResourceRecords: [{Value: $ip}]}] else $saved end) as $old
+        | {Changes: ([.[] | {Action: "DELETE", ResourceRecordSet: .}] + [$old[] | {Action: "UPSERT", ResourceRecordSet: .}])}' <<<"$records")"
+    echo "DNS changes for $DOMAIN:"
+    show_changes "$batch"
+    ! preview || return 0
+    change_records "$batch"
+    echo "DNS failover is off"
+}
+
+failover_job() {
+    read_records
+    [[ "$active" == true ]] || die "DNS failover is not on; run: standby activate $job"
+    # Start the tasks before the traffic moves, and keep them.
+    [[ -z "$service" ]] || start_tasks "$(running_tasks desiredCount)"
+    request_standby
+    # Inverted alone would send the traffic back when the primary really stops.
+    aws route53 update-health-check --health-check-id "$health_check" --disabled --inverted >/dev/null
+    echo "Traffic moves to the standby within about two minutes and stays there until: standby failback $job"
+}
+
+failback_job() {
+    local status
+    status="$(curl -ksS -o /dev/null -w '%{http_code}' --max-time 15 --connect-to "$DOMAIN:$HEALTH_PORT:$PRIMARY_IP:$HEALTH_PORT" \
+        "${HEALTH_PROTOCOL,,}://$DOMAIN:$HEALTH_PORT$HEALTH_PATH" 2>/dev/null)" || true
+    [[ "$status" =~ ^[23] ]] || die "the primary server does not answer $HEALTH_PATH (status $status); traffic stays on the standby"
+    aws route53 update-health-check --health-check-id "$health_check" --no-disabled --no-inverted >/dev/null
+    echo "Traffic returns to the primary server within about two minutes"
+    if [[ -n "$service" ]]; then
+        echo "Waiting five minutes for DNS caches before the standby tasks stop"
+        sleep "${STANDBY_DRAIN_SECONDS:-300}"
+        stop_tasks=true
+        stop_idle_tasks
+    fi
+}
+
+status_job() {
+    local health="fails" answer
+    read_records
+    ! primary_healthy || health="healthy"
+    ! forced || health="not checked; traffic is forced to the standby until: standby failback $job"
+    echo "Primary server $PRIMARY_IP: $health"
+    [[ -z "$service" ]] || echo "Standby tasks: $(running_tasks runningCount) running, $(running_tasks desiredCount) wanted"
+    if [[ "$active" != true ]]; then
+        echo "DNS failover: off; turn it on with: standby activate $job"
+        return
+    fi
+    answer="$(aws route53 test-dns-answer --hosted-zone-id "$zone" --record-name "$DOMAIN" --record-type A | jq -r '.RecordData | join(" ")')"
+    if [[ "$answer" == "$PRIMARY_IP" ]]; then
+        echo "DNS failover: on; traffic goes to the primary server"
+    else
+        echo "DNS failover: on; traffic goes to the standby ($answer)"
+    fi
+}
+
+remove_job() {
+    read_records
+    [[ "$active" != true ]] || die "DNS failover is still on; first run: standby deactivate --apply $job"
+    echo "Delete from AWS: stack $stack and repository $stack in $REGION, stack $stack-watch in us-east-1"
+    echo "Your tables, the DNS zone and the primary server stay"
+    ! preview || return 0
+    aws cloudformation delete-stack --region us-east-1 --stack-name "$stack-watch"
+    aws cloudformation delete-stack --stack-name "$stack"
+    aws cloudformation wait stack-delete-complete --region us-east-1 --stack-name "$stack-watch"
+    aws cloudformation wait stack-delete-complete --stack-name "$stack"
+    aws ecr delete-repository --repository-name "$stack" --force >/dev/null
+    echo "Removed $job; its config file stays"
+}
+
+init_job() {
+    config="${HOME:-}/.config/standby/$job.conf"
+    [[ ! -e "$config" ]] || die "$config exists"
+    mkdir -p "${config%/*}"
+    show_template >"$config"
+    echo "Edit $config, then run: standby deploy $job"
+}
+
+apply=false
+words=()
+for argument in "$@"; do
+    case "$argument" in
+        -h | --help) show_help; exit 0 ;;
+        --apply) apply=true ;;
+        *) words+=("$argument") ;;
+    esac
+done
+action="${words[0]:-}"
+job="${words[1]:-}"
+case "$action:${#words[@]}:$apply" in
+    activate:2:* | deactivate:2:* | remove:2:*) ;;
+    init:2:false | deploy:2:false | status:2:false | check:2:false | failover:2:false | failback:2:false) ;;
+    *) show_help >&2; exit 2 ;;
+esac
+[[ "$job" =~ ^[a-z][a-z0-9-]{0,40}$ ]] || die "a job name has lower-case letters, digits and -, and starts with a letter"
+[[ "$action" != init ]] || { init_job; exit; }
+
+templates="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../lib" && pwd)"
+[[ -f "$templates/standby.yaml" ]] || templates+=/cloudshell-env
+[[ -f "$templates/standby.yaml" ]] || die "the templates are missing; run install.sh again"
+load_job
+state="${HOME:-}/.local/state/standby/$job"
+stop_tasks=false
+work="$(mktemp -d)"
+trap finish EXIT
+
+if [[ "$action" == deploy ]]; then
+    deploy_job
+    exit
+fi
+read_outputs
+find_zone
+case "$action" in
+    check) check_standby ;;
+    *) "${action}_job" ;;
+esac

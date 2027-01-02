@@ -64,6 +64,8 @@ for name in .zshrc .customize_environment; do
 done
 [[ -x "$HOME/.local/bin/shellsync" ]] || fail "shellsync was not installed"
 [[ -x "$HOME/.local/bin/dbbackup" ]] || fail "dbbackup was not installed"
+"$HOME/.local/bin/standby" init web >/dev/null || fail "standby was not installed"
+[[ "$("$HOME/.local/bin/standby" status web 2>&1)" != *"templates are missing"* ]] || fail "the standby templates were not installed"
 [[ "$(cat "$HOME"/.zshrc.bak.*)" == "my zshrc" ]] || fail ".zshrc was not backed up"
 grep -q -- '--statedir="$ts_home/.tailscale"' "$HOME/.customize_environment" || \
     fail "tailscaled starts without --statedir, which disables Tailscale SSH"

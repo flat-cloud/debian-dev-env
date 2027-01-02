@@ -157,6 +157,9 @@ lib/nodetmp-runtime.sh .local/lib/cloudshell-env/nodetmp-runtime.sh
 bin/nodetmp .local/bin/nodetmp
 bin/shellsync .local/bin/shellsync
 bin/dbbackup .local/bin/dbbackup
+bin/standby .local/bin/standby
+lib/standby.yaml .local/lib/cloudshell-env/standby.yaml
+lib/standby-watch.yaml .local/lib/cloudshell-env/standby-watch.yaml
 claude/skills/cloudshell/SKILL.md .claude/skills/cloudshell/SKILL.md
 claude/skills/cloudshell/scripts/worktrees.sh .claude/skills/cloudshell/scripts/worktrees.sh
 EOF
@@ -283,6 +286,14 @@ fi
 if [ -f "$SCRIPT_DIR/bin/dbbackup" ]; then
     cp "$SCRIPT_DIR/bin/dbbackup" "$HOME_DIR/.local/bin/dbbackup"
     chmod +x "$HOME_DIR/.local/bin/dbbackup"
+fi
+
+# Install standby with its AWS templates. It deploys nothing by itself.
+if [ -f "$SCRIPT_DIR/bin/standby" ]; then
+    mkdir -p "$HOME_DIR/.local/lib/cloudshell-env"
+    cp "$SCRIPT_DIR"/lib/standby*.yaml "$HOME_DIR/.local/lib/cloudshell-env/"
+    cp "$SCRIPT_DIR/bin/standby" "$HOME_DIR/.local/bin/standby"
+    chmod +x "$HOME_DIR/.local/bin/standby"
 fi
 
 # 1c-2. Claude Code skill for Cloud Shell storage management

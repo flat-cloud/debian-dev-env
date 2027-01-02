@@ -156,6 +156,7 @@ lib/nodetmp-mounts.sh .local/lib/cloudshell-env/nodetmp-mounts.sh
 lib/nodetmp-runtime.sh .local/lib/cloudshell-env/nodetmp-runtime.sh
 bin/nodetmp .local/bin/nodetmp
 bin/shellsync .local/bin/shellsync
+bin/dbbackup .local/bin/dbbackup
 claude/skills/cloudshell/SKILL.md .claude/skills/cloudshell/SKILL.md
 claude/skills/cloudshell/scripts/worktrees.sh .claude/skills/cloudshell/scripts/worktrees.sh
 EOF
@@ -276,6 +277,12 @@ bash "$SCRIPT_DIR/scripts/install-storage.sh" || \
 if [ -f "$SCRIPT_DIR/bin/shellsync" ]; then
     cp "$SCRIPT_DIR/bin/shellsync" "$HOME_DIR/.local/bin/shellsync"
     chmod +x "$HOME_DIR/.local/bin/shellsync"
+fi
+
+# Install dbbackup for database and volume backups. It schedules nothing by itself.
+if [ -f "$SCRIPT_DIR/bin/dbbackup" ]; then
+    cp "$SCRIPT_DIR/bin/dbbackup" "$HOME_DIR/.local/bin/dbbackup"
+    chmod +x "$HOME_DIR/.local/bin/dbbackup"
 fi
 
 # 1c-2. Claude Code skill for Cloud Shell storage management
